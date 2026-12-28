@@ -187,6 +187,7 @@ pub fn feature_action_warnings(v: &FeatureVerification, kind: TransactionKind) -
         }
         // Rekey is a config transaction on the multisig itself, not an
         // operation on the feature account, so it has no feature-state warnings.
+        TransactionKind::Upgrade(_) => return warnings,
         TransactionKind::Rekey => {}
     }
     if let FeatureGateStatus::Unexpected { owner, data_len } = v.status {
@@ -460,7 +461,7 @@ pub fn config_fingerprint(ms: &Multisig) -> String {
 
 /// Parse an upgradeable-loader ProgramData account into its upgrade authority
 /// and the ELF that follows the fixed-size metadata header.
-fn parse_programdata(data: &[u8]) -> Result<(Option<Pubkey>, &[u8])> {
+pub(crate) fn parse_programdata(data: &[u8]) -> Result<(Option<Pubkey>, &[u8])> {
     if data.len() < PROGRAMDATA_HEADER_LEN {
         return Err(eyre!(
             "programdata account too small: {} bytes (expected at least {})",
@@ -507,7 +508,7 @@ fn trim_trailing_zeros(bytes: &[u8]) -> &[u8] {
     &bytes[..end]
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         out.push_str(&format!("{byte:02x}"));

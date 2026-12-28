@@ -1041,8 +1041,8 @@ pub fn create_feature_gate_transaction_message(
         crate::commands::TransactionKind::Revoke => {
             vec![feature_gate_program::revoke_pending_activation(&feature_id)]
         }
-        crate::commands::TransactionKind::Rekey => {
-            return Err(eyre::eyre!("Rekey is not a feature gate operation"));
+        crate::commands::TransactionKind::Rekey | crate::commands::TransactionKind::Upgrade(_) => {
+            return Err(eyre::eyre!("Expected a feature gate operation"));
         }
     };
 

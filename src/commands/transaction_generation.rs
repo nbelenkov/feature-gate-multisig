@@ -1,4 +1,5 @@
-use super::child::{self, ChildAction};
+use super::child::{self, ChildAction, ChildSummary};
+use super::upgrade::warn_about_multisig;
 use eyre::Result;
 use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
@@ -27,6 +28,7 @@ pub enum TransactionKind {
     Activate,
     Revoke,
     Rekey,
+    Upgrade(super::upgrade::Upgrade),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -38,8 +40,16 @@ pub enum ProposalAction {
 }
 
 impl TransactionKind {
+    pub(super) fn vault_message(self, vault: Pubkey) -> Result<crate::squads::TransactionMessage> {
+        match self {
+            Self::Upgrade(target) => target.message(vault),
+            _ => crate::provision::create_feature_gate_transaction_message(vault, self),
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
+            TransactionKind::Upgrade(_) => "Program upgrade",
             TransactionKind::Activate => "Feature Gate Activate",
             TransactionKind::Revoke => "Feature Gate Revoke",
             TransactionKind::Rekey => "Rekey Multisig - PERMANENTLY DISABLES VOTING",
@@ -82,10 +92,10 @@ pub(crate) fn build_config_actions_for_kind(
 
             Ok(actions)
         }
-        // Other transaction kinds (Activate, Revoke) use vault transactions, not config transactions
-        TransactionKind::Activate | TransactionKind::Revoke => Err(eyre::eyre!(
-            "build_config_actions_for_kind called with non-config TransactionKind"
-        )),
+        // Only rekeying uses a config transaction.
+        TransactionKind::Activate | TransactionKind::Revoke | TransactionKind::Upgrade(_) => Err(
+            eyre::eyre!("build_config_actions_for_kind called with non-config TransactionKind"),
+        ),
     }
 }
 
@@ -480,11 +490,11 @@ fn ensure_parent_vault_member_on_child(
 fn approve_and_maybe_execute_parent(
     rpc_client: &solana_rpc_client::rpc_client::RpcClient,
     parent_multisig: &Pubkey,
-    parent_ms: &SquadsMultisig,
     parent_proposal_index: u64,
     fee_payer_signer: &dyn Signer,
-    operation: ProposalAction,
+    child: ChildSummary,
     expected: &VaultTransactionMessage,
+    sha256: Option<&str>,
 ) -> Result<()> {
     let stored = crate::provision::fetch_vault_transaction(
         rpc_client,
@@ -515,16 +525,29 @@ fn approve_and_maybe_execute_parent(
     output::Output::field("Parent proposal approved (sig)", &approve_sig);
 
     // If approvals meet threshold, offer to execute the parent proposal now
-    let (approved, threshold, status) =
-        get_proposal_status_and_threshold(parent_multisig, parent_proposal_index, rpc_client)?;
+    let parent_ms = fetch_squads_multisig(rpc_client, parent_multisig, "parent multisig")?;
+    let proposal =
+        crate::provision::fetch_proposal(rpc_client, parent_multisig, parent_proposal_index)?;
     let (is_fee_payer_member, has_execute_permission) =
-        check_member_permission(parent_ms, &fee_payer_signer.pubkey(), PERMISSION_EXECUTE);
+        check_member_permission(&parent_ms, &fee_payer_signer.pubkey(), PERMISSION_EXECUTE);
 
-    if matches!(status, crate::squads::ProposalStatus::Approved { .. })
-        && is_fee_payer_member
+    if matches!(
+        proposal.status,
+        crate::squads::ProposalStatus::Approved { .. }
+    ) && is_fee_payer_member
         && has_execute_permission
         && confirm_action("Execute this parent proposal now?", true)
     {
+        // The create and approve transactions may have taken several slots.
+        // Re-read the live accounts after the final prompt, before signing.
+        if let Some(TransactionKind::Upgrade(target)) = child.kind {
+            if !matches!(child.operation, ProposalAction::Reject) {
+                let digest =
+                    sha256.ok_or_else(|| eyre::eyre!("Missing independent upgrade SHA-256"))?;
+                target.verify(rpc_client, get_vault_pda(&child.multisig, 0).0, digest)?;
+                output::Output::info("Reverified upgrade buffer before parent execution.");
+            }
+        }
         let fresh_blockhash = rpc_client.get_latest_blockhash()?;
         // Parent multisig always stores vault transactions, even when creating config on child
         let exec_msg = create_execute_transaction_message(
@@ -541,7 +564,7 @@ fn approve_and_maybe_execute_parent(
             .map_err(|e| eyre::eyre!("Failed to execute parent proposal: {}", e))?;
         output::Output::field("Parent proposal executed (sig)", &exec_sig);
 
-        let success_message = match operation {
+        let success_message = match child.operation {
             ProposalAction::Approve => "Parent vault cast an approval vote on the child proposal.",
             ProposalAction::Reject => "Parent vault cast a rejection vote on the child proposal.",
             ProposalAction::Execute => "Child transaction has been executed via parent multisig!",
@@ -557,7 +580,8 @@ fn approve_and_maybe_execute_parent(
     } else {
         output::Output::hint(&format!(
             "Parent approvals {}/{} - waiting for more confirmations before execution.",
-            approved, threshold
+            proposal.approved.len(),
+            parent_ms.threshold
         ));
     }
     Ok(())
@@ -575,11 +599,12 @@ fn handle_parent_multisig_flow(
     parent_multisig: Pubkey,
     child_multisig: Pubkey,
     proposal_index: u64,
-    kind: Option<TransactionKind>,
+    target: (Option<TransactionKind>, Option<&str>),
     fee_payer_signer: &dyn Signer,
     rpc_url: &str,
     action: ChildAction,
 ) -> Result<()> {
+    let (kind, sha256) = target;
     let operation = action.operation();
     let rpc_client = create_rpc_client(rpc_url);
 
@@ -590,6 +615,9 @@ fn handle_parent_multisig_flow(
         .checked_add(1)
         .ok_or_else(|| eyre::eyre!("Parent transaction index exhausted"))?;
 
+    if matches!(kind, Some(TransactionKind::Upgrade(_))) {
+        warn_about_multisig(parent_multisig, &parent_ms);
+    }
     ensure_fee_payer_can_initiate(&parent_ms, &fee_payer_signer.pubkey(), &parent_multisig)?;
 
     // The parent acts on the child as its vault PDA, which must be a child member.
@@ -701,55 +729,19 @@ fn handle_parent_multisig_flow(
         approve_and_maybe_execute_parent(
             &rpc_client,
             &parent_multisig,
-            &parent_ms,
             parent_next_index,
             fee_payer_signer,
-            operation,
+            summary,
             &expected,
+            sha256,
         )?;
     }
     Ok(())
 }
 
-pub fn approve_common_feature_gate_proposal(
+pub fn reject_proposal(
     config: &Config,
-    feature_gate_multisig_address: Pubkey,
-    voting_key: Pubkey,
-    fee_payer_path: String,
-    proposal_index: u64,
-    kind: TransactionKind,
-) -> Result<()> {
-    approve_common_proposal(
-        config,
-        feature_gate_multisig_address,
-        voting_key,
-        fee_payer_path,
-        proposal_index,
-        kind,
-    )
-}
-
-pub fn reject_common_feature_gate_proposal(
-    config: &Config,
-    feature_gate_multisig_address: Pubkey,
-    voting_key: Pubkey,
-    fee_payer_path: String,
-    proposal_index: u64,
-    kind: TransactionKind,
-) -> Result<()> {
-    reject_proposal(
-        config,
-        feature_gate_multisig_address,
-        voting_key,
-        fee_payer_path,
-        proposal_index,
-        Some(kind),
-    )
-}
-
-pub(super) fn reject_proposal(
-    config: &Config,
-    feature_gate_multisig_address: Pubkey,
+    multisig_address: Pubkey,
     voting_key: Pubkey,
     fee_payer_path: String,
     proposal_index: u64,
@@ -765,9 +757,9 @@ pub(super) fn reject_proposal(
     if is_parent_multisig {
         return handle_parent_multisig_flow(
             voting_key,
-            feature_gate_multisig_address,
+            multisig_address,
             proposal_index,
-            kind,
+            (kind, None),
             &fee_payer_signer,
             &rpc_url,
             ChildAction::Reject,
@@ -776,13 +768,13 @@ pub(super) fn reject_proposal(
 
     // EOA voting path: voting_key must be a member with Vote permission (preflight,
     // mirroring approve), and must equal the fee payer since only the fee payer signs.
-    let child_ms = fetch_squads_multisig(&rpc_client, &feature_gate_multisig_address, "multisig")?;
+    let child_ms = fetch_squads_multisig(&rpc_client, &multisig_address, "multisig")?;
     verify_member_permission(&child_ms, &voting_key, PERMISSION_VOTE, "Rejecter")?;
     require_eoa_voting_key_matches_fee_payer(&voting_key, &fee_payer_signer.pubkey())?;
 
     let blockhash = rpc_client.get_latest_blockhash()?;
     let transaction_message = create_vote_proposal_message(
-        &feature_gate_multisig_address,
+        &multisig_address,
         &voting_key,
         &fee_payer_signer.pubkey(),
         proposal_index,
@@ -813,14 +805,44 @@ pub(super) fn reject_proposal(
     Ok(())
 }
 
-pub fn execute_common_feature_gate_proposal(
+pub fn execute_proposal(
     config: &Config,
-    feature_gate_multisig_address: Pubkey,
+    multisig_address: Pubkey,
     voting_key: Pubkey,
     fee_payer_path: String,
     proposal_index: u64,
     kind: TransactionKind,
 ) -> Result<()> {
+    execute_proposal_with_digest(
+        config,
+        multisig_address,
+        voting_key,
+        fee_payer_path,
+        proposal_index,
+        kind,
+        None,
+    )
+}
+
+pub(super) fn execute_proposal_with_digest(
+    config: &Config,
+    multisig_address: Pubkey,
+    voting_key: Pubkey,
+    fee_payer_path: String,
+    proposal_index: u64,
+    kind: TransactionKind,
+    sha256: Option<&str>,
+) -> Result<()> {
+    if kind == TransactionKind::Rekey {
+        return execute_common_config_change(
+            config,
+            multisig_address,
+            voting_key,
+            fee_payer_path,
+            proposal_index,
+        );
+    }
+
     let fee_payer_signer = load_signer(&fee_payer_path, "fee payer")?;
 
     let rpc_url = choose_network_from_config(config)?;
@@ -828,17 +850,16 @@ pub fn execute_common_feature_gate_proposal(
 
     // Pre-flight: warn if the feature state is wrong for this action
     // (e.g. revoking something that is not pending fails on-chain).
-    if !confirm_feature_preflight(&rpc_client, &feature_gate_multisig_address, kind)? {
+    if !matches!(kind, TransactionKind::Upgrade(_))
+        && !confirm_feature_preflight(&rpc_client, &multisig_address, kind)?
+    {
         output::Output::info("Cancelled.");
         return Ok(());
     }
 
     // Readiness check: ensure approvals >= threshold on child proposal
-    let (approved, threshold, _status) = get_proposal_status_and_threshold(
-        &feature_gate_multisig_address,
-        proposal_index,
-        &rpc_client,
-    )?;
+    let (approved, threshold, _status) =
+        get_proposal_status_and_threshold(&multisig_address, proposal_index, &rpc_client)?;
     if (approved as u16) < threshold {
         output::Output::hint(&format!(
             "Proposal at index {} not ready to execute yet: approvals {}/{}",
@@ -850,25 +871,12 @@ pub fn execute_common_feature_gate_proposal(
     let is_parent_multisig = load_multisig_if_any(&rpc_client, &voting_key)?.is_some();
 
     if is_parent_multisig {
-        // If this is a config transaction (Rekey), use the config execute path without extra metas.
-        if kind == TransactionKind::Rekey {
-            return handle_parent_multisig_flow(
-                voting_key,
-                feature_gate_multisig_address,
-                proposal_index,
-                Some(TransactionKind::Rekey),
-                &fee_payer_signer,
-                &rpc_url,
-                ChildAction::ExecuteConfig,
-            );
-        }
-
         // Vault transaction execute path. These metas are committed on-chain
         // inside a parent proposal other members ratify, so the record they come
         // from has to be authenticated rather than merely decodable.
         let child_transaction_message = crate::provision::fetch_vault_transaction(
             &rpc_client,
-            &feature_gate_multisig_address,
+            &multisig_address,
             proposal_index,
         )?
         .message;
@@ -876,9 +884,9 @@ pub fn execute_common_feature_gate_proposal(
 
         return handle_parent_multisig_flow(
             voting_key,
-            feature_gate_multisig_address,
+            multisig_address,
             proposal_index,
-            Some(kind),
+            (Some(kind), sha256),
             &fee_payer_signer,
             &rpc_url,
             ChildAction::ExecuteVault(child_execution_account_metas),
@@ -887,7 +895,7 @@ pub fn execute_common_feature_gate_proposal(
 
     execute_vault_as_member(
         &rpc_client,
-        feature_gate_multisig_address,
+        multisig_address,
         voting_key,
         fee_payer_signer.as_ref(),
         proposal_index,
@@ -935,108 +943,79 @@ pub(super) fn execute_vault_as_member(
     Ok(())
 }
 
-pub fn create_feature_gate_proposal(
+pub fn create_vault_proposal(
     config: &Config,
-    feature_gate_multisig_address: Pubkey,
+    multisig: Pubkey,
     voting_key: Pubkey,
     fee_payer_path: String,
     kind: TransactionKind,
+) -> Result<()> {
+    create_vault_proposal_with_digest(config, multisig, voting_key, fee_payer_path, kind, None)
+}
+
+pub(super) fn create_vault_proposal_with_digest(
+    config: &Config,
+    multisig: Pubkey,
+    voting_key: Pubkey,
+    fee_payer_path: String,
+    kind: TransactionKind,
+    sha256: Option<&str>,
 ) -> Result<()> {
     let fee_payer_signer = load_signer(&fee_payer_path, "fee payer")?;
 
     let rpc_url = choose_network_from_config(config)?;
     let rpc_client = create_rpc_client(&rpc_url);
 
-    // Fetch the feature gate multisig to get transaction index
-    let feature_gate_ms = fetch_squads_multisig(
-        &rpc_client,
-        &feature_gate_multisig_address,
-        "feature gate multisig",
-    )?;
+    let ms = fetch_squads_multisig(&rpc_client, &multisig, "multisig")?;
 
-    let next_tx_index = feature_gate_ms.transaction_index + 1;
-    warn_on_duplicate_proposal(
-        &rpc_client,
-        &feature_gate_multisig_address,
-        feature_gate_ms.transaction_index,
-        kind,
-    );
+    let next_tx_index = ms
+        .transaction_index
+        .checked_add(1)
+        .ok_or_else(|| eyre::eyre!("Transaction index exhausted"))?;
+    warn_on_duplicate_proposal(&rpc_client, &multisig, ms.transaction_index, kind);
 
-    // Feature ID is the child vault address (vault 0)
-    let feature_id = get_vault_pda(&feature_gate_multisig_address, 0).0;
+    let vault = get_vault_pda(&multisig, 0).0;
 
     // Pre-flight: warn if the feature state is wrong for this action.
-    if !confirm_feature_preflight(&rpc_client, &feature_gate_multisig_address, kind)? {
+    if !matches!(kind, TransactionKind::Upgrade(_))
+        && !confirm_feature_preflight(&rpc_client, &multisig, kind)?
+    {
         output::Output::info("Cancelled.");
         return Ok(());
     }
 
-    // Detect if voting_key is itself a Squads multisig (parent)
-    let is_parent_multisig = load_multisig_if_any(&rpc_client, &voting_key)?.is_some();
-
-    output::Output::header(&format!("🎯 Create {} Proposal", kind.label()));
-    output::Output::field("Feature ID", &feature_id.to_string());
-    output::Output::field("Multisig", &feature_gate_multisig_address.to_string());
-    output::Output::field("Next Vault Transaction Index", &next_tx_index.to_string());
-
-    if !matches!(kind, TransactionKind::Activate | TransactionKind::Revoke) {
-        return Err(eyre::eyre!("Unsupported kind for feature gate proposal"));
+    output::Output::header(&format!("Create {} Proposal", kind.label()));
+    output::Output::field("Multisig", &multisig.to_string());
+    if matches!(kind, TransactionKind::Activate | TransactionKind::Revoke) {
+        output::Output::field("Feature Gate ID", &vault.to_string());
     }
-
-    if is_parent_multisig {
-        output::Output::info("Parent multisig detected - creating child vault proposal");
-
-        // voting_key is the parent multisig address, derive the vault PDA from it
-        let parent_vault_pda = crate::squads::get_vault_pda(&voting_key, 0).0;
-        output::Output::field(
-            "Parent vault PDA (creator/rent_payer)",
-            &parent_vault_pda.to_string(),
-        );
-
-        let vault_tx_message =
-            crate::provision::create_feature_gate_transaction_message(feature_id, kind)?;
-
-        // Pass the raw vault transaction message - handle_parent_multisig_flow will wrap it
-        // in create_child_create_vault_transaction_and_proposal_message
-        handle_parent_multisig_flow(
+    output::Output::field("Next Vault Transaction Index", &next_tx_index.to_string());
+    let vault_message = kind.vault_message(vault)?;
+    if load_multisig_if_any(&rpc_client, &voting_key)?.is_some() {
+        return handle_parent_multisig_flow(
             voting_key,
-            feature_gate_multisig_address,
+            multisig,
             next_tx_index,
-            Some(kind),
+            (Some(kind), sha256),
             &fee_payer_signer,
             &rpc_url,
-            ChildAction::CreateVault(vault_tx_message),
-        )?;
-
-        output::Output::field(
-            "Vault proposal created at index",
-            &next_tx_index.to_string(),
+            ChildAction::CreateVault(vault_message),
         );
-
-        return Ok(());
     }
 
     // EOA voting path - create vault proposal.
     output::Output::info(&format!("Creating {} proposal...", kind.label()));
 
     // Verify voting_key has Initiate permission
-    verify_member_permission(
-        &feature_gate_ms,
-        &voting_key,
-        PERMISSION_INITIATE,
-        "Creator",
-    )?;
+    verify_member_permission(&ms, &voting_key, PERMISSION_INITIATE, "Creator")?;
 
     require_eoa_voting_key_matches_fee_payer(&voting_key, &fee_payer_signer.pubkey())?;
-
-    let vault_message =
-        crate::provision::create_feature_gate_transaction_message(feature_id, kind)?;
 
     let blockhash = rpc_client.get_latest_blockhash()?;
     let (message, _tx_pda, _proposal_pda) = create_transaction_and_proposal_message(
         &fee_payer_signer.pubkey(),
         &voting_key,
-        &feature_gate_multisig_address,
+        &multisig,
         next_tx_index,
         0,
         vault_message,
@@ -1065,9 +1044,9 @@ pub fn create_feature_gate_proposal(
     Ok(())
 }
 
-pub fn rekey_multisig_feature_gate(
+pub fn rekey_multisig(
     config: &Config,
-    feature_gate_multisig_address: Pubkey,
+    multisig_address: Pubkey,
     voting_key: Pubkey,
     fee_payer_path: String,
 ) -> Result<()> {
@@ -1076,18 +1055,13 @@ pub fn rekey_multisig_feature_gate(
     let rpc_url = choose_network_from_config(config)?;
     let rpc_client = create_rpc_client(&rpc_url);
 
-    // Fetch the feature gate multisig to get its members
-    let feature_gate_ms = fetch_squads_multisig(
-        &rpc_client,
-        &feature_gate_multisig_address,
-        "feature gate multisig",
-    )?;
+    let multisig = fetch_squads_multisig(&rpc_client, &multisig_address, "multisig")?;
 
     // A rekey removes one member per member the endpoint reported, so an endpoint
     // that omits one produces a "brick" that instead leaves that member in sole
     // control. The PDA binding only proves create_key and bump, not the member
     // vector, so corroborate against the roster saved locally at creation.
-    let missing = missing_saved_members(&config.members, &feature_gate_ms.members);
+    let missing = missing_saved_members(&config.members, &multisig.members);
     if !missing.is_empty() {
         return Err(eyre::eyre!(
             "This endpoint reports a member set missing {} saved member(s): {}. A rekey built from it would leave them in control instead of removing them. Refusing to continue.",
@@ -1097,7 +1071,7 @@ pub fn rekey_multisig_feature_gate(
     }
 
     // Build config actions for rekey
-    let actions = build_config_actions_for_kind(TransactionKind::Rekey, &feature_gate_ms.members)?;
+    let actions = build_config_actions_for_kind(TransactionKind::Rekey, &multisig.members)?;
 
     output::Output::header("🔑 Rekey Multisig - Config Actions");
     output::Output::field("Actions count", &actions.len().to_string());
@@ -1135,11 +1109,11 @@ pub fn rekey_multisig_feature_gate(
     }
 
     // Fetch next transaction index (child)
-    let next_tx_index = feature_gate_ms.transaction_index + 1;
+    let next_tx_index = multisig.transaction_index + 1;
     warn_on_duplicate_proposal(
         &rpc_client,
-        &feature_gate_multisig_address,
-        feature_gate_ms.transaction_index,
+        &multisig_address,
+        multisig.transaction_index,
         TransactionKind::Rekey,
     );
 
@@ -1150,9 +1124,9 @@ pub fn rekey_multisig_feature_gate(
         output::Output::info("Parent multisig voting detected - creating parent proposal on child");
         return handle_parent_multisig_flow(
             voting_key,
-            feature_gate_multisig_address,
+            multisig_address,
             next_tx_index,
-            Some(TransactionKind::Rekey),
+            (Some(TransactionKind::Rekey), None),
             &fee_payer_signer,
             &rpc_url,
             ChildAction::CreateConfig(actions),
@@ -1163,13 +1137,11 @@ pub fn rekey_multisig_feature_gate(
     output::Output::info("Creating config transaction for rekey...");
 
     // Get transaction & proposal PDAs
-    let (tx_pda, _) =
-        crate::squads::get_transaction_pda(&feature_gate_multisig_address, next_tx_index);
-    let (proposal_pda, _) =
-        crate::squads::get_proposal_pda(&feature_gate_multisig_address, next_tx_index);
+    let (tx_pda, _) = crate::squads::get_transaction_pda(&multisig_address, next_tx_index);
+    let (proposal_pda, _) = crate::squads::get_proposal_pda(&multisig_address, next_tx_index);
 
     let create_tx_instruction = create_config_transaction_create_instruction(
-        &feature_gate_multisig_address,
+        &multisig_address,
         &tx_pda,
         &voting_key,
         &fee_payer_signer.pubkey(),
@@ -1177,7 +1149,7 @@ pub fn rekey_multisig_feature_gate(
         Some("Rekey multisig - disable voting".to_string()),
     )?;
     let create_proposal_instruction = create_proposal_create_instruction(
-        &feature_gate_multisig_address,
+        &multisig_address,
         &proposal_pda,
         &voting_key,
         &fee_payer_signer.pubkey(),
@@ -1224,12 +1196,13 @@ pub fn rekey_multisig_feature_gate(
         .prompt()
         .unwrap_or(false)
     {
-        approve_common_config_change(
+        approve_proposal(
             config,
-            feature_gate_multisig_address,
+            multisig_address,
             voting_key,
             fee_payer_path,
             next_tx_index,
+            TransactionKind::Rekey,
         )?;
     }
 
@@ -1239,30 +1212,33 @@ pub fn rekey_multisig_feature_gate(
     Ok(())
 }
 
-pub fn approve_common_config_change(
-    config: &Config,
-    multisig_address: Pubkey,
-    voting_key: Pubkey,
-    fee_payer_path: String,
-    transaction_index: u64,
-) -> Result<()> {
-    approve_common_proposal(
-        config,
-        multisig_address,
-        voting_key,
-        fee_payer_path,
-        transaction_index,
-        TransactionKind::Rekey,
-    )
-}
-
-fn approve_common_proposal(
+pub fn approve_proposal(
     config: &Config,
     multisig_address: Pubkey,
     voting_key: Pubkey,
     fee_payer_path: String,
     proposal_index: u64,
     kind: TransactionKind,
+) -> Result<()> {
+    approve_proposal_with_digest(
+        config,
+        multisig_address,
+        voting_key,
+        fee_payer_path,
+        proposal_index,
+        kind,
+        None,
+    )
+}
+
+pub(super) fn approve_proposal_with_digest(
+    config: &Config,
+    multisig_address: Pubkey,
+    voting_key: Pubkey,
+    fee_payer_path: String,
+    proposal_index: u64,
+    kind: TransactionKind,
+    sha256: Option<&str>,
 ) -> Result<()> {
     let fee_payer_signer = load_signer(&fee_payer_path, "fee payer")?;
 
@@ -1277,7 +1253,7 @@ fn approve_common_proposal(
             voting_key,
             multisig_address,
             proposal_index,
-            Some(kind),
+            (Some(kind), sha256),
             &fee_payer_signer,
             &rpc_url,
             ChildAction::Approve,
@@ -1374,7 +1350,7 @@ pub fn execute_common_config_change(
             voting_key,
             multisig_address,
             transaction_index,
-            Some(TransactionKind::Rekey),
+            (Some(TransactionKind::Rekey), None),
             &fee_payer_signer,
             &rpc_url,
             ChildAction::ExecuteConfig,

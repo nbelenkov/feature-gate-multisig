@@ -8,15 +8,16 @@ use crate::provision::{
     create_child_create_config_transaction_and_proposal_message,
     create_child_create_vault_transaction_and_proposal_message,
     create_child_execute_config_transaction_message, create_child_execute_transaction_message,
-    create_feature_gate_transaction_message, fetch_squads_multisig,
+    fetch_squads_multisig,
 };
 use crate::squads::{
     deserialize_squads_account, get_proposal_pda, get_vault_pda, ConfigAction,
-    MultisigCreateProposalArgs, Proposal, TransactionMessage, VaultTransactionMessage,
-    CONFIG_TRANSACTION_CREATE_DISCRIMINATOR, CONFIG_TRANSACTION_EXECUTE_DISCRIMINATOR,
-    CREATE_PROPOSAL_DISCRIMINATOR, CREATE_TRANSACTION_DISCRIMINATOR,
-    EXECUTE_TRANSACTION_DISCRIMINATOR, PROPOSAL_ACCOUNT_DISCRIMINATOR,
-    PROPOSAL_APPROVE_DISCRIMINATOR, PROPOSAL_REJECT_DISCRIMINATOR, SQUADS_MULTISIG_PROGRAM_ID,
+    MultisigCreateProposalArgs, Proposal, TransactionMessage, VaultTransactionCreateArgs,
+    VaultTransactionMessage, CONFIG_TRANSACTION_CREATE_DISCRIMINATOR,
+    CONFIG_TRANSACTION_EXECUTE_DISCRIMINATOR, CREATE_PROPOSAL_DISCRIMINATOR,
+    CREATE_TRANSACTION_DISCRIMINATOR, EXECUTE_TRANSACTION_DISCRIMINATOR,
+    PROPOSAL_ACCOUNT_DISCRIMINATOR, PROPOSAL_APPROVE_DISCRIMINATOR, PROPOSAL_REJECT_DISCRIMINATOR,
+    SQUADS_MULTISIG_PROGRAM_ID,
 };
 use crate::utils::{
     create_child_vote_approve_transaction_message, create_child_vote_reject_transaction_message,
@@ -143,38 +144,28 @@ pub(super) fn inspect(
                 return None;
             }
             if discriminator == CREATE_TRANSACTION_DISCRIMINATOR {
-                for kind in [TransactionKind::Activate, TransactionKind::Revoke] {
-                    let inner =
-                        create_feature_gate_transaction_message(get_vault_pda(&child, 0).0, kind)
-                            .ok()?;
-                    let expected = ChildAction::CreateVault(inner)
-                        .message(child, index, vault, creator)
-                        .ok()?;
-                    if *message == expected.into() {
-                        return Some(ChildSummary {
-                            multisig: child,
-                            index,
-                            operation: ProposalAction::Create,
-                            kind: Some(kind),
-                        });
-                    }
+                let args: VaultTransactionCreateArgs =
+                    borsh::from_slice(first.data.get(8..)?).ok()?;
+                let inner: TransactionMessage =
+                    borsh::from_slice(&args.transaction_message).ok()?;
+                let kind = super::proposal::classify_vault_message(&inner.clone().into(), &child)
+                    .transaction_kind()?;
+                (index, Some(kind), ChildAction::CreateVault(inner))
+            } else if discriminator == CONFIG_TRANSACTION_CREATE_DISCRIMINATOR {
+                let ms = fetch_squads_multisig(rpc, &child, "child multisig").ok()?;
+                if ms.members.is_empty() {
+                    return None;
                 }
+                let actions =
+                    build_config_actions_for_kind(TransactionKind::Rekey, &ms.members).ok()?;
+                (
+                    index,
+                    Some(TransactionKind::Rekey),
+                    ChildAction::CreateConfig(actions),
+                )
+            } else {
                 return None;
             }
-            if discriminator != CONFIG_TRANSACTION_CREATE_DISCRIMINATOR {
-                return None;
-            }
-            let ms = fetch_squads_multisig(rpc, &child, "child multisig").ok()?;
-            if ms.members.is_empty() {
-                return None;
-            }
-            let actions =
-                build_config_actions_for_kind(TransactionKind::Rekey, &ms.members).ok()?;
-            (
-                index,
-                Some(TransactionKind::Rekey),
-                ChildAction::CreateConfig(actions),
-            )
         }
         [_] => {
             let proposal_position = match discriminator {
@@ -200,9 +191,7 @@ pub(super) fn inspect(
                 }
                 EXECUTE_TRANSACTION_DISCRIMINATOR => {
                     let inner: VaultTransactionMessage =
-                        create_feature_gate_transaction_message(get_vault_pda(&child, 0).0, kind?)
-                            .ok()?
-                            .into();
+                        kind?.vault_message(get_vault_pda(&child, 0).0).ok()?.into();
                     ChildAction::ExecuteVault(inner.execution_account_metas().ok()?)
                 }
                 _ => return None,
@@ -231,8 +220,7 @@ mod tests {
         payer: Pubkey,
         kind: TransactionKind,
     ) -> VaultTransactionMessage {
-        let inner =
-            create_feature_gate_transaction_message(get_vault_pda(&child, 0).0, kind).unwrap();
+        let inner = kind.vault_message(get_vault_pda(&child, 0).0).unwrap();
         ChildAction::CreateVault(inner)
             .message(child, 7, get_vault_pda(&parent, 0).0, payer)
             .unwrap()
@@ -246,7 +234,14 @@ mod tests {
         let child = Pubkey::new_unique();
         let payer = Pubkey::new_unique();
 
-        for kind in [TransactionKind::Activate, TransactionKind::Revoke] {
+        for kind in [
+            TransactionKind::Activate,
+            TransactionKind::Revoke,
+            TransactionKind::Upgrade(crate::commands::upgrade::Upgrade {
+                program: Pubkey::new_unique(),
+                buffer: Pubkey::new_unique(),
+            }),
+        ] {
             let message = create(parent, child, payer, kind);
             let summary = inspect(&rpc, &parent, payer, &message).unwrap();
             assert!(matches!(summary.operation, ProposalAction::Create));

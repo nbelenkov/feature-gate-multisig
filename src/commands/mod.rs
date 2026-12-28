@@ -6,6 +6,7 @@ pub mod interactive;
 pub mod proposal;
 pub mod show;
 pub mod transaction_generation;
+pub(crate) mod upgrade;
 pub mod verify;
 
 pub use check_signer::check_signer_command;

@@ -3,12 +3,12 @@
 //! the interactive menu uses, so signers can act from a runbook one-liner.
 
 use super::child::{self, ChildSummary};
+use super::upgrade::{Upgrade, UpgradeRequest};
 use crate::commands::transaction_generation::{
-    approve_as_member, approve_common_config_change, approve_common_feature_gate_proposal,
-    build_config_actions_for_kind, confirm_action, create_feature_gate_proposal,
-    execute_common_config_change, execute_common_feature_gate_proposal, execute_vault_as_member,
-    reject_common_feature_gate_proposal, reject_proposal, rekey_multisig_feature_gate,
-    TransactionKind,
+    approve_as_member, approve_proposal, approve_proposal_with_digest,
+    build_config_actions_for_kind, confirm_action, create_vault_proposal,
+    create_vault_proposal_with_digest, execute_proposal, execute_proposal_with_digest,
+    execute_vault_as_member, reject_proposal, rekey_multisig, TransactionKind,
 };
 use crate::output::Output;
 use crate::provision::{create_rpc_client, fetch_squads_multisig};
@@ -57,20 +57,25 @@ pub fn proposal_command(
         config,
         command,
         args.multisig,
-        Some(args.kind),
+        Some(Intent::Feature(args.kind)),
         args.voting_key,
         args.keypair,
         args.index,
     )
 }
 
+pub(crate) enum Intent {
+    Feature(TransactionKind),
+    Upgrade(UpgradeRequest),
+}
+
 // The interactive picker has no transaction kind to supply for a rejection
 // of an unsupported action. Never invent a feature action for that case.
-pub(super) fn run_proposal(
+pub(crate) fn run_proposal(
     config: &Config,
     command: ProposalCommand,
     multisig: Pubkey,
-    requested: Option<TransactionKind>,
+    intent: Option<Intent>,
     voting_key: Option<Pubkey>,
     keypair: Option<String>,
     index: Option<u64>,
@@ -94,49 +99,104 @@ pub(super) fn run_proposal(
     // everywhere, making the multisig, proposal and transaction PDAs identical on
     // every network. Establish the cluster before signing so a rehearsal cannot
     // be forwarded to mainnet as a real governance action.
-    match crate::verification::resolve_cluster(&create_rpc_client(&rpc_url), &rpc_url) {
-        Ok((_, true)) => {}
-        Ok((_, false)) => Output::warning(
-            "Could not confirm which cluster this endpoint serves; the signature below is not bound to the network you selected.",
-        ),
-        Err(e) => return Err(e),
+    let rpc = create_rpc_client(&rpc_url);
+    let (mainnet, verified) = crate::verification::resolve_cluster(&rpc, &rpc_url)?;
+    if !verified {
+        Output::warning("Could not confirm which cluster this endpoint serves; the signature below is not bound to the network you selected.");
     }
+    let (requested, request) = match intent {
+        Some(Intent::Upgrade(request)) => {
+            eyre::ensure!(
+                !is_assume_yes(),
+                "Program upgrades require explicit confirmation"
+            );
+            eyre::ensure!(verified, "Cannot verify the cluster for this upgrade");
+            (None, Some(request))
+        }
+        Some(Intent::Feature(TransactionKind::Upgrade(_))) => {
+            return Err(eyre::eyre!("Use the upgrade verification flow"))
+        }
+        Some(Intent::Feature(kind)) => (Some(kind), None),
+        None => (None, None),
+    };
 
+    let sha256 = request.as_ref().and_then(|r| r.sha256.as_deref());
     if matches!(command, ProposalCommand::Propose) {
-        return match requested {
-            Some(TransactionKind::Rekey) => {
-                rekey_multisig_feature_gate(config, multisig, voting_key, fee_payer_path)
+        let kind = if let Some(request) = &request {
+            let target = Upgrade {
+                program: request.program,
+                buffer: request
+                    .buffer
+                    .ok_or_else(|| eyre::eyre!("An upgrade proposal requires --buffer"))?,
+            };
+            Output::header("Propose program upgrade");
+            Output::field("Network", &rpc_url);
+            request.confirm(&rpc, mainnet, multisig, target, false)?;
+            TransactionKind::Upgrade(target)
+        } else {
+            requested.ok_or_else(|| eyre::eyre!("Choose a transaction kind to propose."))?
+        };
+        return match kind {
+            TransactionKind::Rekey => rekey_multisig(config, multisig, voting_key, fee_payer_path),
+            TransactionKind::Activate | TransactionKind::Revoke => {
+                create_vault_proposal(config, multisig, voting_key, fee_payer_path, kind)
             }
-            Some(kind) => {
-                create_feature_gate_proposal(config, multisig, voting_key, fee_payer_path, kind)
-            }
-            None => Err(eyre::eyre!("Choose a transaction kind to propose.")),
+            TransactionKind::Upgrade(_) => create_vault_proposal_with_digest(
+                config,
+                multisig,
+                voting_key,
+                fee_payer_path,
+                kind,
+                sha256,
+            ),
         };
     }
 
     let index = index.ok_or_else(|| {
         eyre::eyre!("--index is required: the proposal index to act on (see `show`)")
     })?;
-    let rpc = create_rpc_client(&rpc_url);
     let on_chain = describe_transaction(&rpc, &multisig, index);
     on_chain.check_action(command, index)?;
     let kind = on_chain.transaction_kind();
+    if request.is_some() && !matches!(kind, Some(TransactionKind::Upgrade(_))) {
+        return Err(eyre::eyre!(
+            "Proposal #{index} is not a verified program upgrade"
+        ));
+    }
     if kind.is_none() && requested.is_some() {
         Output::warning("The target has no verified feature type. The supplied --kind cannot identify it. Check the rejection target and index.");
     }
-    if kind.is_some() && kind != requested {
+    if request.is_none() && kind.is_some() && kind != requested {
         return Err(eyre::eyre!(
             "Proposal #{index} is {} on-chain, but you specified {}. Refusing to act on a different transaction than intended.",
             on_chain.description(), requested.map_or("an unsupported action", |k| k.label())
         ));
     }
-    ensure_actionable(&rpc, &multisig, index, command, on_chain)?;
+    let ms = ensure_actionable(&rpc, &multisig, index, command, on_chain)?;
     disclose_pending_action(&multisig, index, command, on_chain, &rpc_url);
+    if let (Some(request), Some(TransactionKind::Upgrade(target))) = (&request, kind) {
+        let authority = match on_chain {
+            ProposalKind::ChildAction(child) => {
+                super::upgrade::warn_about_multisig(multisig, &ms);
+                child.multisig
+            }
+            _ => multisig,
+        };
+        request.confirm(
+            &rpc,
+            mainnet,
+            authority,
+            target,
+            on_chain.is_rejection(command),
+        )?;
+    }
     if matches!(on_chain, ProposalKind::ChildAction(_)) {
-        if !confirm_action(
-            &format!("{command:?} parent proposal #{index} for this child action?"),
-            false,
-        ) {
+        if request.is_none()
+            && !confirm_action(
+                &format!("{command:?} parent proposal #{index} for this child action?"),
+                false,
+            )
+        {
             return Err(eyre::eyre!("Child action requires explicit confirmation."));
         }
         // The outer transaction is always a vault action, including a vote
@@ -157,39 +217,35 @@ pub(super) fn run_proposal(
     }
 
     match (command, kind) {
-        (ProposalCommand::Reject, Some(kind)) => reject_common_feature_gate_proposal(
-            config,
-            multisig,
-            voting_key,
-            fee_payer_path,
-            index,
-            kind,
-        ),
-        (ProposalCommand::Reject, None) => {
-            reject_proposal(config, multisig, voting_key, fee_payer_path, index, None)
+        (ProposalCommand::Reject, kind) => {
+            reject_proposal(config, multisig, voting_key, fee_payer_path, index, kind)
         }
-        (ProposalCommand::Approve, Some(TransactionKind::Rekey)) => {
-            approve_common_config_change(config, multisig, voting_key, fee_payer_path, index)
+        (ProposalCommand::Approve | ProposalCommand::Execute, Some(kind)) => {
+            let approving = matches!(command, ProposalCommand::Approve);
+            if matches!(kind, TransactionKind::Upgrade(_)) {
+                let act = if approving {
+                    approve_proposal_with_digest
+                } else {
+                    execute_proposal_with_digest
+                };
+                act(
+                    config,
+                    multisig,
+                    voting_key,
+                    fee_payer_path,
+                    index,
+                    kind,
+                    sha256,
+                )
+            } else {
+                let act = if approving {
+                    approve_proposal
+                } else {
+                    execute_proposal
+                };
+                act(config, multisig, voting_key, fee_payer_path, index, kind)
+            }
         }
-        (ProposalCommand::Approve, Some(kind)) => approve_common_feature_gate_proposal(
-            config,
-            multisig,
-            voting_key,
-            fee_payer_path,
-            index,
-            kind,
-        ),
-        (ProposalCommand::Execute, Some(TransactionKind::Rekey)) => {
-            execute_common_config_change(config, multisig, voting_key, fee_payer_path, index)
-        }
-        (ProposalCommand::Execute, Some(kind)) => execute_common_feature_gate_proposal(
-            config,
-            multisig,
-            voting_key,
-            fee_payer_path,
-            index,
-            kind,
-        ),
         _ => Err(unverifiable_proposal_error(index)),
     }
 }
@@ -212,10 +268,10 @@ fn ensure_actionable(
     index: u64,
     command: ProposalCommand,
     kind: ProposalKind,
-) -> Result<()> {
+) -> Result<crate::squads::Multisig> {
     let proposal = crate::provision::fetch_proposal(rpc_client, multisig, index)?;
-    let stale_index =
-        fetch_squads_multisig(rpc_client, multisig, "multisig")?.stale_transaction_index;
+    let ms = fetch_squads_multisig(rpc_client, multisig, "multisig")?;
+    let stale_index = ms.stale_transaction_index;
 
     if crate::commands::interactive::is_actionable(
         command,
@@ -224,14 +280,14 @@ fn ensure_actionable(
         index,
         stale_index,
     ) {
-        return Ok(());
+        return Ok(ms);
     }
 
     let action = match command {
         ProposalCommand::Approve => "approved",
         ProposalCommand::Reject => "rejected",
         ProposalCommand::Execute => "executed",
-        ProposalCommand::Propose => return Ok(()),
+        ProposalCommand::Propose => return Ok(ms),
     };
     let status = proposal_status_label(&proposal.status);
     let stale_note = if index <= stale_index {
@@ -264,26 +320,22 @@ fn disclose_pending_action(
     };
     Output::header(&format!("About to {verb} proposal #{index}"));
     Output::field("On-chain action", &kind.description());
-    match kind {
+    let target = match kind {
         ProposalKind::ChildAction(child) => {
             Output::field("Parent multisig", &multisig.to_string());
             Output::field("Child multisig", &child.multisig.to_string());
-            if child.kind.is_some() {
-                Output::field(
-                    "Child feature gate (vault 0)",
-                    &kind.feature_gate(multisig).to_string(),
-                );
-            }
+            child.multisig
         }
         _ => {
             Output::field("Multisig", &multisig.to_string());
-            if kind.transaction_kind().is_some() {
-                Output::field(
-                    "Feature gate (vault 0)",
-                    &kind.feature_gate(multisig).to_string(),
-                );
-            }
+            *multisig
         }
+    };
+    if matches!(
+        kind.transaction_kind(),
+        Some(TransactionKind::Activate | TransactionKind::Revoke)
+    ) {
+        Output::field("Feature Gate ID", &get_vault_pda(&target, 0).0.to_string());
     }
     Output::field(
         "Network",
@@ -334,6 +386,7 @@ pub(crate) enum ProposalKind {
     Activate,
     Revoke,
     Rekey,
+    Upgrade(Upgrade),
     /// A config transaction that is not the canonical rekey. It can still add or
     /// remove members and move the threshold, so it must never share a label
     /// with a direct feature action.
@@ -344,8 +397,14 @@ pub(crate) enum ProposalKind {
 }
 
 impl ProposalKind {
+    pub(super) fn is_rejection(self, command: ProposalCommand) -> bool {
+        matches!(command, ProposalCommand::Reject)
+            || matches!(self, Self::ChildAction(child) if matches!(child.operation, super::ProposalAction::Reject))
+    }
+
     pub(crate) fn label(self) -> &'static str {
         match self {
+            ProposalKind::Upgrade(_) => "Program upgrade",
             ProposalKind::Activate => "Activate feature gate",
             ProposalKind::Revoke => "Revoke feature gate",
             ProposalKind::Rekey => "Rekey - PERMANENTLY DISABLES VOTING",
@@ -356,24 +415,22 @@ impl ProposalKind {
         }
     }
 
-    pub(super) fn feature_gate(self, multisig: &Pubkey) -> Pubkey {
-        let target = match self {
-            Self::ChildAction(child) => child.multisig,
-            _ => *multisig,
-        };
-        get_vault_pda(&target, 0).0
-    }
-
     pub(crate) fn description(self) -> String {
         match self {
+            Self::Upgrade(target) => {
+                format!("Upgrade {} from buffer {}", target.program, target.buffer)
+            }
             Self::ChildAction(child) => format!(
                 "{:?} {} on child {} #{}",
                 child.operation,
                 match child.kind {
-                    Some(TransactionKind::Activate) => "activation",
-                    Some(TransactionKind::Revoke) => "revocation",
-                    Some(TransactionKind::Rekey) => "rekey (permanently disables voting)",
-                    None => "unsupported proposal",
+                    Some(TransactionKind::Upgrade(target)) =>
+                        format!("upgrade {} from buffer {}", target.program, target.buffer),
+                    Some(TransactionKind::Activate) => "activation".to_owned(),
+                    Some(TransactionKind::Revoke) => "revocation".to_owned(),
+                    Some(TransactionKind::Rekey) =>
+                        "rekey (permanently disables voting)".to_owned(),
+                    None => "unsupported proposal".to_owned(),
                 },
                 child.multisig,
                 child.index
@@ -387,6 +444,7 @@ impl ProposalKind {
 
     pub(crate) fn transaction_kind(self) -> Option<TransactionKind> {
         match self {
+            ProposalKind::Upgrade(target) => Some(TransactionKind::Upgrade(target)),
             ProposalKind::Activate => Some(TransactionKind::Activate),
             ProposalKind::Revoke => Some(TransactionKind::Revoke),
             ProposalKind::Rekey => Some(TransactionKind::Rekey),
@@ -411,6 +469,7 @@ impl ProposalKind {
         match self {
             ProposalKind::Unknown => true,
             ProposalKind::Activate
+            | ProposalKind::Upgrade(_)
             | ProposalKind::Revoke
             | ProposalKind::Rekey
             | ProposalKind::ConfigChange
@@ -425,6 +484,7 @@ impl ProposalKind {
         match self {
             ProposalKind::Rekey | ProposalKind::ConfigChange => true,
             ProposalKind::Activate
+            | ProposalKind::Upgrade(_)
             | ProposalKind::Revoke
             | ProposalKind::ChildAction(_)
             | ProposalKind::Other
@@ -549,7 +609,10 @@ fn is_canonical_rekey(actions: &[crate::squads::ConfigAction], members: &[Member
 }
 
 /// Match the complete compiled message, including privileges and unused keys.
-fn classify_vault_message(message: &VaultTransactionMessage, multisig: &Pubkey) -> ProposalKind {
+pub(super) fn classify_vault_message(
+    message: &VaultTransactionMessage,
+    multisig: &Pubkey,
+) -> ProposalKind {
     if message.account_keys.contains(&SQUADS_MULTISIG_PROGRAM_ID)
         || !message.address_table_lookups.is_empty()
         || message.instructions.iter().any(|ix| {
@@ -563,6 +626,9 @@ fn classify_vault_message(message: &VaultTransactionMessage, multisig: &Pubkey) 
         return ProposalKind::Other;
     }
     let gate = get_vault_pda(multisig, 0).0;
+    if let Some(target) = Upgrade::recognize(message, gate) {
+        return ProposalKind::Upgrade(target);
+    }
     for (kind, proposal) in [
         (TransactionKind::Activate, ProposalKind::Activate),
         (TransactionKind::Revoke, ProposalKind::Revoke),

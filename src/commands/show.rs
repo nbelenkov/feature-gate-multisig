@@ -15,8 +15,8 @@ use crate::squads::{
 };
 use crate::utils::*;
 use crate::verification::{
-    expected_signers, is_autonomous, is_rekeyed, known_signer_name, member_set_warnings_for,
-    multisig_safety_warnings, program_warnings, resolve_cluster, verify_feature_gate,
+    classify_feature_account, expected_signers, is_autonomous, is_rekeyed, known_signer_name,
+    member_set_warnings_for, multisig_safety_warnings, program_warnings, resolve_cluster,
     verify_squads_program, FeatureGateStatus,
 };
 use colored::*;
@@ -37,7 +37,7 @@ pub fn show_command(
     // by the prompt below. Nothing downstream re-validates a string.
     let address = match address {
         Some(address) => address,
-        None => validate_pubkey_with_retry("Enter the feature gate multisig address:")?,
+        None => validate_pubkey_with_retry("Enter the multisig address:")?,
     };
     let rpc_url = match network {
         Some(arg) => resolve_network_arg(config, &arg)?,
@@ -71,10 +71,7 @@ fn show_multisig(
     let multisig = fetch_squads_multisig(&rpc_client, &multisig_pubkey, "multisig")?;
     let vault0 = get_vault_pda(&multisig_pubkey, 0).0;
 
-    // Classify every transaction up front: it feeds the proposals table and
-    // tells us what this multisig is. A parent (voting) multisig's proposals
-    // wrap actions on child multisigs; a feature gate multisig's proposals
-    // act on the feature account.
+    // Classify the proposals without assigning a permanent role to the multisig.
     // transaction_index is unbounded remote data and the PDA binding does not
     // constrain it, so cap the sweep instead of allocating and fetching per the
     // endpoint's count. Same window the interactive picker uses.
@@ -116,8 +113,11 @@ fn show_multisig(
     let mut unreadable: Vec<&str> = Vec::new();
     for url in &networks {
         let client = create_rpc_client(url);
-        let state = match verify_feature_gate(&client, &multisig_pubkey) {
-            Ok(v) => feature_status_label(&v.status),
+        let state = match client.get_account_with_commitment(&vault0, client.commitment()) {
+            Ok(response) => match response.value {
+                Some(account) => vault_status_label(&account.owner, &account.data),
+                None => "Unallocated".to_string(),
+            },
             Err(_) => "unreachable".to_string(),
         };
         states.push(format!("{}: {}", get_network_display(url), state));
@@ -254,12 +254,14 @@ fn show_multisig(
     offer_detail_drilldown(&rpc_client, &multisig_pubkey, &multisig)
 }
 
-fn feature_status_label(status: &FeatureGateStatus) -> String {
-    match status {
-        FeatureGateStatus::Fresh => "Fresh (not activated)".to_string(),
-        FeatureGateStatus::Pending => "Pending activation".to_string(),
-        FeatureGateStatus::Activated { slot } => format!("Activated (slot {slot})"),
-        FeatureGateStatus::Unexpected { .. } => "Unexpected state".to_string(),
+fn vault_status_label(owner: &Pubkey, data: &[u8]) -> String {
+    match classify_feature_account(owner, data) {
+        FeatureGateStatus::Fresh => "System-owned".to_string(),
+        FeatureGateStatus::Pending => "Feature gate pending activation".to_string(),
+        FeatureGateStatus::Activated { slot } => format!("Feature gate activated at slot {slot}"),
+        FeatureGateStatus::Unexpected { owner, data_len } => {
+            format!("Owner {owner} ({data_len} bytes)")
+        }
     }
 }
 
@@ -1015,6 +1017,25 @@ fn fetch_and_display_proposal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_confirmed_feature_accounts_get_feature_labels() {
+        use crate::feature_gate_program::{FEATURE_ACCOUNT_SIZE, FEATURE_GATE_PROGRAM_ID};
+        let system = solana_system_interface::program::ID;
+        assert_eq!(vault_status_label(&system, &[]), "System-owned");
+        let mut data = [0; FEATURE_ACCOUNT_SIZE];
+        assert_eq!(
+            vault_status_label(&FEATURE_GATE_PROGRAM_ID, &data),
+            "Feature gate pending activation"
+        );
+        data[0] = 1;
+        data[1] = 42;
+        assert_eq!(
+            vault_status_label(&FEATURE_GATE_PROGRAM_ID, &data),
+            "Feature gate activated at slot 42"
+        );
+        assert!(!vault_status_label(&Pubkey::new_unique(), &data).contains("Feature gate"));
+    }
 
     /// `transaction_index` is unbounded remote data and the PDA binding does not
     /// constrain it, so it must never size an allocation or drive one network

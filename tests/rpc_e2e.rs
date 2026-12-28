@@ -28,9 +28,8 @@ use feature_gate_multisig_tool::commands::proposal::{
     proposal_command, ProposalCommand, ProposalCommandArgs,
 };
 use feature_gate_multisig_tool::commands::transaction_generation::{
-    approve_common_feature_gate_proposal, create_feature_gate_proposal,
-    execute_common_feature_gate_proposal, reject_common_feature_gate_proposal,
-    rekey_multisig_feature_gate, TransactionKind,
+    approve_proposal, create_vault_proposal, execute_proposal, reject_proposal, rekey_multisig,
+    TransactionKind,
 };
 use feature_gate_multisig_tool::commands::verify::verify_command;
 use feature_gate_multisig_tool::feature_gate_program::{
@@ -328,7 +327,7 @@ fn rpc_e2e_1_activate_feature_gate() {
         let voter = fixture.parent_multisigs[i];
         let keypair_path = &fixture.parent_key_paths[i];
 
-        approve_common_feature_gate_proposal(
+        approve_proposal(
             &fixture.config,
             fixture.child_multisig,
             voter,
@@ -344,7 +343,7 @@ fn rpc_e2e_1_activate_feature_gate() {
     // Step 5: Execute the proposal
     let executor_multisig = fixture.parent_multisigs[0];
 
-    execute_common_feature_gate_proposal(
+    execute_proposal(
         &fixture.config,
         fixture.child_multisig,
         executor_multisig,
@@ -430,7 +429,7 @@ fn rpc_e2e_2_revoke_feature_gate() {
     let revocation_index = child_ms_before.transaction_index + 1;
 
     // Create revocation proposal via parent multisig.
-    create_feature_gate_proposal(
+    create_vault_proposal(
         &fixture.config,
         fixture.child_multisig,
         fixture.parent_multisigs[0],
@@ -473,7 +472,7 @@ fn rpc_e2e_2_revoke_feature_gate() {
     // Step 3: Approve revocation with enough approvals to meet the original threshold.
     println!("\nStep 3: Approve revocation with 3 approvals");
 
-    approve_common_feature_gate_proposal(
+    approve_proposal(
         &fixture.config,
         fixture.child_multisig,
         fixture.parent_multisigs[0],
@@ -483,7 +482,7 @@ fn rpc_e2e_2_revoke_feature_gate() {
     )
     .expect("parent[0] approves revoke proposal");
 
-    approve_common_feature_gate_proposal(
+    approve_proposal(
         &fixture.config,
         fixture.child_multisig,
         fixture.parent_multisigs[1],
@@ -493,7 +492,7 @@ fn rpc_e2e_2_revoke_feature_gate() {
     )
     .expect("EOA approves revoke proposal");
 
-    approve_common_feature_gate_proposal(
+    approve_proposal(
         &fixture.config,
         fixture.child_multisig,
         fixture.parent_multisigs[2],
@@ -528,7 +527,7 @@ fn rpc_e2e_2_revoke_feature_gate() {
     // Step 4: Execute the revocation.
     println!("\nStep 4: Execute revocation");
 
-    execute_common_feature_gate_proposal(
+    execute_proposal(
         &fixture.config,
         fixture.child_multisig,
         fixture.parent_multisigs[0],
@@ -576,7 +575,7 @@ fn rpc_e2e_3_reject_activation() {
     let vault_proposal_index = child_ms.transaction_index + 1;
 
     // Create a new activation proposal via parent[0]
-    create_feature_gate_proposal(
+    create_vault_proposal(
         &fixture.config,
         fixture.child_multisig,
         fixture.parent_multisigs[0],
@@ -596,25 +595,25 @@ fn rpc_e2e_3_reject_activation() {
     // Reject from one parent multisig and the EOA (2 rejections needed for 4 members, threshold 3)
     let parent_multisig_pda = fixture.parent_multisigs[0];
     let keypair_path = &fixture.parent_key_paths[0];
-    reject_common_feature_gate_proposal(
+    reject_proposal(
         &fixture.config,
         fixture.child_multisig,
         parent_multisig_pda,
         keypair_path.clone(),
         proposal_index,
-        TransactionKind::Activate,
+        Some(TransactionKind::Activate),
     )
     .expect("reject activation proposal by parent");
     println!("✅ Parent 1 rejected proposal");
 
     // EOA rejection
-    reject_common_feature_gate_proposal(
+    reject_proposal(
         &fixture.config,
         fixture.child_multisig,
         fixture.eoa_member,
         fixture.eoa_key_path.clone(),
         proposal_index,
-        TransactionKind::Activate,
+        Some(TransactionKind::Activate),
     )
     .expect("reject activation proposal by eoa");
     println!("✅ EOA member rejected proposal");
@@ -676,7 +675,7 @@ fn rpc_e2e_4_reject_revocation() {
     let vault_proposal_index = child_ms.transaction_index + 1;
 
     // Create a new revocation proposal via parent[2] (skip EOA at index 1)
-    create_feature_gate_proposal(
+    create_vault_proposal(
         &fixture.config,
         fixture.child_multisig,
         fixture.parent_multisigs[2],
@@ -697,24 +696,24 @@ fn rpc_e2e_4_reject_revocation() {
     let parent_multisig_pda = fixture.parent_multisigs[0];
     let keypair_path = &fixture.parent_key_paths[0];
 
-    reject_common_feature_gate_proposal(
+    reject_proposal(
         &fixture.config,
         fixture.child_multisig,
         parent_multisig_pda,
         keypair_path.clone(),
         proposal_index,
-        TransactionKind::Revoke,
+        Some(TransactionKind::Revoke),
     )
     .expect("reject revocation proposal by parent");
     println!("✅ Parent 1 rejected revocation proposal");
 
-    reject_common_feature_gate_proposal(
+    reject_proposal(
         &fixture.config,
         fixture.child_multisig,
         fixture.eoa_member,
         fixture.eoa_key_path.clone(),
         proposal_index,
-        TransactionKind::Revoke,
+        Some(TransactionKind::Revoke),
     )
     .expect("reject revocation proposal by eoa");
     println!("✅ EOA member rejected revocation proposal");
@@ -778,7 +777,7 @@ fn rpc_e2e_5_reject_rekey() {
     // Ensure the rekey proposal exists. Create via parent[0] if missing.
     let (child_proposal_pda, _) = get_proposal_pda(&fixture.child_multisig, proposal_index);
     if client.get_account(&child_proposal_pda).is_err() {
-        rekey_multisig_feature_gate(
+        rekey_multisig(
             &fixture.config,
             fixture.child_multisig,
             fixture.parent_multisigs[0],
@@ -796,25 +795,25 @@ fn rpc_e2e_5_reject_rekey() {
     let rejecting_parent_ms = fixture.parent_multisigs[2];
     let rejecting_parent_path = &fixture.parent_key_paths[2];
 
-    reject_common_feature_gate_proposal(
+    reject_proposal(
         &fixture.config,
         fixture.child_multisig,
         rejecting_parent_ms,
         rejecting_parent_path.clone(),
         proposal_index,
-        TransactionKind::Rekey,
+        Some(TransactionKind::Rekey),
     )
     .expect("reject rekey proposal by parent");
     println!("✅ Parent 2 rejected rekey proposal");
 
     // EOA rejection
-    reject_common_feature_gate_proposal(
+    reject_proposal(
         &fixture.config,
         fixture.child_multisig,
         fixture.eoa_member,
         fixture.eoa_key_path.clone(),
         proposal_index,
-        TransactionKind::Rekey,
+        Some(TransactionKind::Rekey),
     )
     .expect("reject rekey proposal by eoa");
     println!("✅ EOA member rejected rekey proposal");
@@ -874,8 +873,8 @@ fn rpc_e2e_6_rekey_feature_gate_multisig() {
     // Ensure the rekey proposal exists. The CLI does not auto-schedule rekey, so we create it.
     let (child_proposal_pda, _) = get_proposal_pda(&fixture.child_multisig, proposal_index);
     if client.get_account(&child_proposal_pda).is_err() {
-        // Use rekey_multisig_feature_gate to create the rekey proposal via parent[3] (skip EOA at index 1)
-        rekey_multisig_feature_gate(
+        // Use rekey_multisig to create the rekey proposal via parent[3] (skip EOA at index 1)
+        rekey_multisig(
             &fixture.config,
             fixture.child_multisig,
             fixture.parent_multisigs[3],
@@ -896,7 +895,7 @@ fn rpc_e2e_6_rekey_feature_gate_multisig() {
         let voter = fixture.parent_multisigs[i];
         let keypair_path = &fixture.parent_key_paths[i];
 
-        approve_common_feature_gate_proposal(
+        approve_proposal(
             &fixture.config,
             fixture.child_multisig,
             voter,
@@ -912,7 +911,7 @@ fn rpc_e2e_6_rekey_feature_gate_multisig() {
     // Execute via parent 2 (skip EOA at index 1 and differ from proposer)
     let executor_multisig = fixture.parent_multisigs[2];
 
-    execute_common_feature_gate_proposal(
+    execute_proposal(
         &fixture.config,
         fixture.child_multisig,
         executor_multisig,
@@ -978,7 +977,7 @@ fn rpc_e2e_7_eoa_activation_flow() {
     // We need 2 EOA approvals to meet threshold 2.
 
     // EOA[0] approves the activation proposal
-    approve_common_feature_gate_proposal(
+    approve_proposal(
         &config,
         child_multisig,
         eoa_pubkeys[0],
@@ -991,7 +990,7 @@ fn rpc_e2e_7_eoa_activation_flow() {
     println!("✅ EOA[0] approved activation proposal (1/2)");
 
     // EOA[1] approves the activation proposal
-    approve_common_feature_gate_proposal(
+    approve_proposal(
         &config,
         child_multisig,
         eoa_pubkeys[1],
@@ -1019,7 +1018,7 @@ fn rpc_e2e_7_eoa_activation_flow() {
     }
 
     // EOA[1] executes the proposal
-    execute_common_feature_gate_proposal(
+    execute_proposal(
         &config,
         child_multisig,
         eoa_pubkeys[1],
@@ -1084,7 +1083,7 @@ fn rpc_e2e_8_eoa_revocation_flow() {
     // We need 2 EOA approvals to meet threshold 2.
 
     // EOA[0] approves the activation proposal
-    approve_common_feature_gate_proposal(
+    approve_proposal(
         &config,
         child_multisig,
         eoa_pubkeys[0],
@@ -1095,7 +1094,7 @@ fn rpc_e2e_8_eoa_revocation_flow() {
     .expect("EOA[0] approves activation");
 
     // EOA[1] approves the activation proposal
-    approve_common_feature_gate_proposal(
+    approve_proposal(
         &config,
         child_multisig,
         eoa_pubkeys[1],
@@ -1106,7 +1105,7 @@ fn rpc_e2e_8_eoa_revocation_flow() {
     .expect("EOA[1] approves activation");
 
     // EOA[1] executes the activation
-    execute_common_feature_gate_proposal(
+    execute_proposal(
         &config,
         child_multisig,
         eoa_pubkeys[1],
@@ -1133,7 +1132,7 @@ fn rpc_e2e_8_eoa_revocation_flow() {
     let revocation_index = child_ms.transaction_index + 1;
 
     // EOA[2] creates revocation proposal (different from activation creator)
-    create_feature_gate_proposal(
+    create_vault_proposal(
         &config,
         child_multisig,
         eoa_pubkeys[2],
@@ -1149,7 +1148,7 @@ fn rpc_e2e_8_eoa_revocation_flow() {
 
     // With threshold 2, two approvals are required.
     // Note: Creating a proposal does NOT auto-approve it - we need to explicitly approve
-    approve_common_feature_gate_proposal(
+    approve_proposal(
         &config,
         child_multisig,
         eoa_pubkeys[2],
@@ -1159,7 +1158,7 @@ fn rpc_e2e_8_eoa_revocation_flow() {
     )
     .expect("EOA[2] approves revocation");
 
-    approve_common_feature_gate_proposal(
+    approve_proposal(
         &config,
         child_multisig,
         eoa_pubkeys[0],
@@ -1187,7 +1186,7 @@ fn rpc_e2e_8_eoa_revocation_flow() {
     }
 
     // EOA[2] executes the revocation
-    execute_common_feature_gate_proposal(
+    execute_proposal(
         &config,
         child_multisig,
         eoa_pubkeys[2],
@@ -1298,7 +1297,7 @@ fn rpc_e2e_9_verify_checks() {
 
     // Activate: two EOAs approve, one executes.
     for i in 0..2 {
-        approve_common_feature_gate_proposal(
+        approve_proposal(
             &config,
             child_multisig,
             eoa_pubkeys[i],
@@ -1308,7 +1307,7 @@ fn rpc_e2e_9_verify_checks() {
         )
         .expect("EOA approves activation");
     }
-    execute_common_feature_gate_proposal(
+    execute_proposal(
         &config,
         child_multisig,
         eoa_pubkeys[1],
@@ -2718,4 +2717,305 @@ fn rpc_e2e_22_parent_can_only_reject_an_unsupported_child_change() {
             .threshold,
         2
     );
+}
+
+// Stage loader-v3 accounts only in the local Surfpool bank. Exercise actual
+// Squads and loader instructions after setup, without shipping a program ELF.
+fn stage_upgrade(client: &RpcClient, vault: Pubkey) -> (Pubkey, Pubkey, Vec<u8>) {
+    use feature_gate_multisig_tool::verification::BPF_LOADER_UPGRADEABLE_ID as LOADER;
+    use solana_rpc_client_api::request::RpcRequest;
+    let program = Keypair::new().pubkey();
+    let buffer = Keypair::new().pubkey();
+    let data = Pubkey::find_program_address(&[program.as_ref()], &LOADER).0;
+    let memo = Pubkey::from_str_const("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
+    let elf = client.get_account(&memo).unwrap().data;
+    assert!(elf.starts_with(b"\x7fELF"));
+    let set = |address: Pubkey, bytes: Vec<u8>, executable: bool| {
+        let params = serde_json::json!([address.to_string(),{
+            "owner":LOADER.to_string(), "executable":executable, "lamports":2_000_000_000u64,
+            "data": bytes.iter().map(|b|format!("{b:02x}")).collect::<String>()
+        }]);
+        client
+            .send::<serde_json::Value>(
+                RpcRequest::Custom {
+                    method: "surfnet_setAccount",
+                },
+                params,
+            )
+            .unwrap();
+    };
+    let mut deployed = [
+        3u32.to_le_bytes().as_slice(),
+        &0u64.to_le_bytes(),
+        &[1],
+        vault.as_ref(),
+    ]
+    .concat();
+    let old = Pubkey::from_str_const("Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo");
+    deployed.extend(client.get_account(&old).unwrap().data);
+    deployed.resize(45 + elf.len(), 0);
+    set(data, deployed, false);
+    set(
+        program,
+        [2u32.to_le_bytes().as_slice(), data.as_ref()].concat(),
+        true,
+    );
+    set(
+        buffer,
+        [1u32.to_le_bytes().as_slice(), &[1], vault.as_ref(), &elf].concat(),
+        false,
+    );
+    (program, buffer, elf)
+}
+
+fn upgrade_command(
+    op: &str,
+    multisig: Pubkey,
+    voter: Pubkey,
+    path: &str,
+    program: Pubkey,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_feature-gate-multisig-tool"));
+    cmd.args([
+        op,
+        "--kind",
+        "upgrade",
+        "--multisig",
+        &multisig.to_string(),
+        "--network",
+        &rpc_url(),
+        "--voting-key",
+        &voter.to_string(),
+        "--keypair",
+        path,
+        "--program-id",
+        &program.to_string(),
+    ]);
+    cmd
+}
+
+fn run_upgrade(cmd: &mut std::process::Command, error: Option<&str>) -> String {
+    let out = cmd.output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    match error {
+        None => {
+            assert!(out.status.success(), "{cmd:?}: {text}");
+            assert!(
+                text.contains("Program ID") && text.contains("Buffer"),
+                "{text}"
+            );
+            assert!(!text.contains("Feature Gate ID"), "{text}");
+        }
+        Some(reason) => assert!(
+            !out.status.success() && text.contains(reason),
+            "{cmd:?}: {text}"
+        ),
+    }
+    text
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    solana_sha256_hasher::hash(bytes)
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[test]
+#[ignore = "requires a running surfpool validator; run via make test-surfpool"]
+fn rpc_e2e_23_upgrade_via_parent() {
+    init_test_env();
+    let client = RpcClient::new_with_commitment(rpc_url(), CommitmentConfig::confirmed());
+    wait_for_account(&client, &SQUADS_MULTISIG_PROGRAM_ID);
+    let (_, parent, parent_vault, members, paths) = setup_eoa_multisig(&client, "upgrade", 2);
+    let payer = load_signer(&paths[0], "payer").unwrap();
+    let (child, _) = create_multisig(
+        rpc_url(),
+        payer.as_ref(),
+        &Keypair::new(),
+        vec![Member {
+            key: parent_vault,
+            permissions: full_permissions(),
+        }],
+        1,
+        None,
+    )
+    .unwrap();
+    let vault = get_vault_pda(&child, 0).0;
+    let (program, buffer, elf) = stage_upgrade(&client, vault);
+    let digest = sha256(&elf);
+    let bad = "0".repeat(64);
+    for (op, index, outer) in [
+        ("propose", None, 2),
+        ("propose", None, 3),
+        ("approve", Some(2), 4),
+        ("execute", Some(2), 5),
+        ("reject", Some(1), 6),
+    ] {
+        if op == "reject" {
+            // Executing #2 consumed the shared buffer. Rejecting #1 must still work.
+            assert!(client
+                .get_account_with_commitment(&buffer, client.commitment())
+                .unwrap()
+                .value
+                .is_none());
+        }
+        let mut cmd = upgrade_command(op, child, parent, &paths[0], program);
+        if let Some(i) = index {
+            cmd.args(["--index", &i.to_string()]);
+        } else {
+            cmd.args(["--buffer", &buffer.to_string()]);
+        }
+        if op != "reject" {
+            cmd.args(["--sha256", &digest]);
+        }
+        run_upgrade(&mut cmd, None);
+        assert_eq!(
+            proposal_at(&client, &parent, outer).approved,
+            vec![members[0]]
+        );
+
+        // Creation embeds the proposer's rent payer. Other parent operations
+        // can be completed by the second member, including rejection without a hash.
+        let executor = usize::from(index.is_some());
+        for (action, signer) in [("approve", 1), ("execute", executor)] {
+            let resume = || {
+                let mut cmd =
+                    upgrade_command(action, parent, members[signer], &paths[signer], program);
+                cmd.args(["--index", &outer.to_string()]);
+                cmd
+            };
+            if op == "reject" {
+                run_upgrade(&mut resume(), None);
+            } else {
+                run_upgrade(resume().args(["--sha256", &bad]), Some("SHA-256 mismatch"));
+                run_upgrade(resume().args(["--sha256", &digest]), None);
+            }
+        }
+        assert!(matches!(
+            proposal_at(&client, &parent, outer).status,
+            ProposalStatus::Executed { .. }
+        ));
+    }
+    assert!(matches!(
+        proposal_at(&client, &child, 1).status,
+        ProposalStatus::Rejected { .. }
+    ));
+    assert!(matches!(
+        proposal_at(&client, &child, 2).status,
+        ProposalStatus::Executed { .. }
+    ));
+    let data = Pubkey::find_program_address(
+        &[program.as_ref()],
+        &feature_gate_multisig_tool::verification::BPF_LOADER_UPGRADEABLE_ID,
+    )
+    .0;
+    let deployed = client.get_account(&data).unwrap();
+    assert_eq!(&deployed.data[45..], elf);
+    assert_eq!(&deployed.data[13..45], vault.as_ref());
+    assert_eq!(client.get_balance(&buffer).unwrap(), 0);
+    assert!(client.get_balance(&vault).unwrap() > 0);
+}
+
+#[test]
+#[ignore = "requires a running surfpool validator; run via make test-surfpool"]
+fn rpc_e2e_24_direct_upgrade() {
+    init_test_env();
+    let client = RpcClient::new_with_commitment(rpc_url(), CommitmentConfig::confirmed());
+    wait_for_account(&client, &SQUADS_MULTISIG_PROGRAM_ID);
+    let (_, ms, vault, members, paths) = setup_eoa_multisig(&client, "direct_upgrade", 2);
+    let (program, buffer, elf) = stage_upgrade(&client, vault);
+    let digest = sha256(&elf);
+    let bad = "0".repeat(64);
+    let propose = || {
+        let mut cmd = upgrade_command("propose", ms, members[0], &paths[0], program);
+        cmd.args(["--buffer", &buffer.to_string()]);
+        cmd
+    };
+    run_upgrade(&mut propose(), Some("--sha256"));
+    run_upgrade(propose().args(["--sha256", &bad]), Some("SHA-256 mismatch"));
+    run_upgrade(
+        propose().args(["--sha256", &digest, "--yes"]),
+        Some("explicit confirmation"),
+    );
+    run_upgrade(propose().args(["--sha256", &digest]), None);
+    let act = |op, signer: usize, id| {
+        let mut cmd = upgrade_command(op, ms, members[signer], &paths[signer], id);
+        cmd.args(["--index", "2"]);
+        cmd
+    };
+    run_upgrade(
+        act("approve", 0, Pubkey::new_unique()).args(["--sha256", &digest]),
+        Some("Program ID mismatch"),
+    );
+    for (op, signer) in [("approve", 0), ("approve", 1), ("execute", 1)] {
+        run_upgrade(&mut act(op, signer, program), Some("--sha256"));
+        run_upgrade(
+            act(op, signer, program).args(["--sha256", &bad]),
+            Some("SHA-256 mismatch"),
+        );
+        run_upgrade(act(op, signer, program).args(["--sha256", &digest]), None);
+    }
+    assert!(matches!(
+        proposal_at(&client, &ms, 2).status,
+        ProposalStatus::Executed { .. }
+    ));
+    assert_eq!(client.get_balance(&buffer).unwrap(), 0);
+}
+
+#[test]
+#[ignore = "requires a running surfpool validator; run via make test-surfpool"]
+fn rpc_e2e_25_immediate_parent_upgrade() {
+    init_test_env();
+    let client = RpcClient::new_with_commitment(rpc_url(), CommitmentConfig::confirmed());
+    wait_for_account(&client, &SQUADS_MULTISIG_PROGRAM_ID);
+    let payer = Keypair::new();
+    let path = env::temp_dir().join("immediate-upgrade.json");
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&payer.to_bytes().to_vec()).unwrap(),
+    )
+    .unwrap();
+    let sig = client
+        .request_airdrop(&payer.pubkey(), 10_000_000_000)
+        .unwrap();
+    client.confirm_transaction(&sig).unwrap();
+    let authority = Pubkey::new_unique();
+    let parent = create_multisig_with_config_authority(&client, &payer, authority);
+    let (child, _) = create_multisig(
+        rpc_url(),
+        &payer,
+        &Keypair::new(),
+        vec![Member {
+            key: get_vault_pda(&parent, 0).0,
+            permissions: full_permissions(),
+        }],
+        1,
+        None,
+    )
+    .unwrap();
+    let (program, buffer, elf) = stage_upgrade(&client, get_vault_pda(&child, 0).0);
+    for op in ["propose", "approve", "execute"] {
+        let mut cmd = upgrade_command(op, child, parent, path.to_str().unwrap(), program);
+        if op == "propose" {
+            cmd.args(["--buffer", &buffer.to_string()]);
+        } else {
+            cmd.args(["--index", "1"]);
+        }
+        let output = run_upgrade(cmd.args(["--sha256", &sha256(&elf)]), None);
+        assert!(
+            output.contains(&format!("config authority {authority}")),
+            "{output}"
+        );
+        assert!(output.contains("Reverified upgrade buffer"), "{output}");
+    }
+    assert!(matches!(
+        proposal_at(&client, &child, 1).status,
+        ProposalStatus::Executed { .. }
+    ));
 }
