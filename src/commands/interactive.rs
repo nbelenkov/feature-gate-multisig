@@ -1,13 +1,13 @@
 use crate::commands::proposal::{
-    describe_transaction, proposal_status_label, unverifiable_proposal_error, ProposalKind,
+    describe_transaction, proposal_status_label, run_proposal, ProposalKind,
 };
 use crate::commands::{
-    check_signer_command, config_command, create_command, proposal_command, show_command,
-    verify_command, ProposalCommand, ProposalCommandArgs, TransactionKind,
+    check_signer_command, config_command, create_command, show_command, verify_command,
+    ProposalCommand, TransactionKind,
 };
 use crate::output::Output;
 use crate::provision::{create_rpc_client, fetch_proposal, fetch_squads_multisig};
-use crate::squads::{get_vault_pda, ProposalStatus};
+use crate::squads::ProposalStatus;
 use crate::utils::*;
 use eyre::Result;
 use inquire::{Confirm, Select, Text};
@@ -116,7 +116,6 @@ fn handle_proposal_action(config: &Config, last_multisig: &mut Option<String>) -
         last_multisig.as_deref(),
     )?;
     *last_multisig = Some(multisig.to_string());
-    let feature_gate_id = get_vault_pda(&multisig, 0).0;
 
     // Pick the network once up front: the proposal picker queries it, and the
     // single-network config makes the downstream flows skip their own prompt.
@@ -143,7 +142,7 @@ fn handle_proposal_action(config: &Config, last_multisig: &mut Option<String>) -
         let Some(kind) = prompt_for_transaction_kind()? else {
             return Ok(());
         };
-        (ProposalCommand::Propose, kind, None)
+        (ProposalCommand::Propose, Some(kind), None)
     } else {
         let command = match action_choice {
             "Approve" => ProposalCommand::Approve,
@@ -153,34 +152,21 @@ fn handle_proposal_action(config: &Config, last_multisig: &mut Option<String>) -
         };
 
         let (index, proposal_kind) = prompt_for_proposal_index(&rpc_client, &multisig, command)?;
-        // Nothing could be established about an Unknown proposal, and the flow
-        // below refuses it anyway - so say so here rather than walking the user
-        // through choosing a type for a proposal that cannot be acted on.
-        if proposal_kind.is_unverifiable() {
-            return Err(unverifiable_proposal_error(index));
-        }
-        let kind = match proposal_kind.transaction_kind() {
-            Some(kind) => kind,
-            // Not a shape this tool creates; the user has to say how to route it.
-            None => {
-                Output::warning(
-                    "Could not classify this proposal from its on-chain transaction; select its type:",
-                );
-                let Some(kind) = prompt_for_transaction_kind()? else {
-                    return Ok(());
-                };
-                kind
-            }
+        proposal_kind.check_action(command, index)?;
+        let kind = proposal_kind.transaction_kind();
+        let target = match proposal_kind {
+            ProposalKind::ChildAction(_) => format!("parent multisig {multisig}"),
+            _ => format!("multisig {multisig}"),
         };
 
         // Name the endpoint: the same governance address exists on several
         // clusters, so which one is being signed against is part of the decision.
         let confirmed = Confirm::new(&format!(
-            "You're about to {} proposal #{} ({}) on feature gate {} via {} ({}). Continue?",
+            "You're about to {} proposal #{} ({}) on {} via {} ({}). Continue?",
             action_choice.to_lowercase(),
             index,
-            proposal_kind.label(),
-            feature_gate_id,
+            proposal_kind.description(),
+            target,
             get_network_display(&rpc_url),
             rpc_url,
         ))
@@ -199,16 +185,14 @@ fn handle_proposal_action(config: &Config, last_multisig: &mut Option<String>) -
 
     // Same entry point as the CLI subcommands; the fee payer resolves from the
     // saved config default, prompting only when absent.
-    proposal_command(
+    run_proposal(
         &network_config,
         command,
-        ProposalCommandArgs {
-            multisig,
-            kind,
-            voting_key: Some(voting_key),
-            keypair: None,
-            index,
-        },
+        multisig,
+        kind,
+        Some(voting_key),
+        None,
+        index,
     )
 }
 
@@ -246,7 +230,7 @@ pub(crate) fn is_actionable(
         }
         ProposalCommand::Execute => {
             matches!(status, ProposalStatus::Approved { .. })
-                && (index > stale_index || !matches!(kind, ProposalKind::Rekey))
+                && (index > stale_index || !kind.is_config_transaction())
         }
         ProposalCommand::Propose => true,
     }
@@ -312,20 +296,22 @@ fn prompt_for_proposal_index(
             }
         };
         let kind = describe_transaction(rpc_client, multisig, index);
-        if !is_actionable(
-            action,
-            &proposal.status,
-            kind,
-            index,
-            ms.stale_transaction_index,
-        ) {
+        if kind.check_action(action, index).is_err()
+            || !is_actionable(
+                action,
+                &proposal.status,
+                kind,
+                index,
+                ms.stale_transaction_index,
+            )
+        {
             skipped += 1;
             continue;
         }
         entries.push((index, kind));
         options.push(format!(
             "#{index} - {} - {} - {} approval(s), {} rejection(s)",
-            kind.label(),
+            kind.description(),
             proposal_status_label(&proposal.status),
             proposal.approved.len(),
             proposal.rejected.len(),
@@ -334,7 +320,7 @@ fn prompt_for_proposal_index(
 
     if skipped > 0 {
         Output::info(&format!(
-            "Skipped {skipped} proposal(s) this action can no longer apply to (executed/rejected/cancelled/stale)."
+            "Skipped {skipped} proposal(s) unavailable for this action."
         ));
     }
 
@@ -452,12 +438,14 @@ mod tests {
             2,
             2
         ));
-        assert!(!is_actionable(
-            ProposalCommand::Execute,
-            &approved,
-            ProposalKind::Rekey,
-            2,
-            2
-        ));
+        for kind in [ProposalKind::Rekey, ProposalKind::ConfigChange] {
+            assert!(!is_actionable(
+                ProposalCommand::Execute,
+                &approved,
+                kind,
+                2,
+                2
+            ));
+        }
     }
 }

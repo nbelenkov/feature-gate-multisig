@@ -1,4 +1,5 @@
 pub mod check_signer;
+mod child;
 pub mod config;
 pub mod create;
 pub mod interactive;

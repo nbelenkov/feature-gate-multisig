@@ -92,7 +92,7 @@ fn show_multisig(
         .collect();
     let looks_like_parent = kinds
         .iter()
-        .any(|kind| matches!(kind, ProposalKind::ChildAction));
+        .any(|kind| matches!(kind, ProposalKind::ChildAction(_)));
 
     println!();
     // Always sweep the endpoint being inspected. Reading proposals from it but
@@ -105,24 +105,13 @@ fn show_multisig(
     }
     let mut network_multisigs: Vec<(&str, Multisig)> = Vec::new();
 
+    Output::header(&format!("📋 Squads Multisig {multisig_pubkey}"));
     if looks_like_parent {
-        Output::header(&format!("📋 Squads Multisig {multisig_pubkey}"));
-        Output::info(
-            "This looks like a parent (voting) multisig: its proposals act on child multisigs.",
-        );
-        Output::field(
-            "Voting identity (vault 0)",
-            &format!("{vault0} (appears as a member on child multisigs)"),
-        );
-    } else {
-        Output::header(&format!("📋 Feature Gate Multisig {multisig_pubkey}"));
-        Output::field("Feature gate (vault 0)", &vault0.to_string());
+        Output::info("This multisig has proposals that act on child multisigs.");
     }
+    Output::field("Vault 0", &vault0.to_string());
 
-    // One sweep for both layouts. Keeping it out of the branch above means vault
-    // 0's on-chain state is always reported: the parent layout is chosen by a
-    // heuristic any member can trip with a single unapproved proposal, and it
-    // used to suppress this line entirely.
+    // Always report vault state, even when a proposal suggests a parent role.
     let mut states: Vec<String> = Vec::new();
     let mut unreadable: Vec<&str> = Vec::new();
     for url in &networks {
@@ -145,12 +134,7 @@ fn show_multisig(
             }
         }
     }
-    let state_label = if looks_like_parent {
-        "Vault 0 state"
-    } else {
-        "Feature state"
-    };
-    Output::field(state_label, &states.join(" | "));
+    Output::field("Vault 0 state", &states.join(" | "));
 
     let voting_members = multisig
         .members
@@ -300,7 +284,7 @@ fn display_proposals_summary(
         #[tabled(rename = "#")]
         index: u64,
         #[tabled(rename = "Kind")]
-        kind: &'static str,
+        kind: String,
         #[tabled(rename = "Status")]
         status: String,
         #[tabled(rename = "Approvals")]
@@ -322,10 +306,13 @@ fn display_proposals_summary(
     let reject_cutoff = voting_members.saturating_sub(approve_cutoff) + 1;
 
     let mut rows = Vec::new();
-    for index in listed_indices(multisig.transaction_index) {
+    for (position, index) in listed_indices(multisig.transaction_index)
+        .into_iter()
+        .enumerate()
+    {
         let kind = kinds
-            .get(index as usize - 1)
-            .map_or("Unknown", |k| k.label());
+            .get(position)
+            .map_or_else(|| "Unknown".to_string(), |k| k.description());
         let proposal = fetch_proposal(rpc_client, multisig_pubkey, index).ok();
         let (status, approvals, rejections, updated) = match proposal {
             Some(p) => (

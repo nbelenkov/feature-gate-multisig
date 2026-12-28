@@ -173,6 +173,35 @@ pub struct ConfigTransaction {
     pub actions: Vec<ConfigAction>,
 }
 
+// The create instruction uses compact vector lengths. Squads stores the same
+// fields with ordinary Borsh vectors. Compare the full stored representation.
+impl From<TransactionMessage> for VaultTransactionMessage {
+    fn from(message: TransactionMessage) -> Self {
+        Self {
+            num_signers: message.num_signers,
+            num_writable_signers: message.num_writable_signers,
+            num_writable_non_signers: message.num_writable_non_signers,
+            account_keys: message.account_keys.into(),
+            instructions: Vec::from(message.instructions)
+                .into_iter()
+                .map(|ix| MultisigCompiledInstruction {
+                    program_id_index: ix.program_id_index,
+                    account_indexes: ix.account_indexes.into(),
+                    data: ix.data.into(),
+                })
+                .collect(),
+            address_table_lookups: Vec::from(message.address_table_lookups)
+                .into_iter()
+                .map(|lookup| MultisigMessageAddressTableLookup {
+                    account_key: lookup.account_key,
+                    writable_indexes: lookup.writable_indexes.into(),
+                    readonly_indexes: lookup.readonly_indexes.into(),
+                })
+                .collect(),
+        }
+    }
+}
+
 impl VaultTransactionMessage {
     /// Returns true if the account at the specified index is a part of static `account_keys` and was requested to be writable.
     pub fn is_static_writable_index(&self, key_index: usize) -> bool {
@@ -233,7 +262,7 @@ impl VaultTransactionMessage {
     }
 }
 
-#[derive(BorshDeserialize, BorshSerialize, Clone)]
+#[derive(BorshDeserialize, BorshSerialize, Clone, PartialEq)]
 pub struct VaultTransactionMessage {
     pub num_signers: u8,
     pub num_writable_signers: u8,
@@ -243,14 +272,14 @@ pub struct VaultTransactionMessage {
     pub address_table_lookups: Vec<MultisigMessageAddressTableLookup>,
 }
 
-#[derive(BorshDeserialize, BorshSerialize, Clone)]
+#[derive(BorshDeserialize, BorshSerialize, Clone, PartialEq)]
 pub struct MultisigCompiledInstruction {
     pub program_id_index: u8,
     pub account_indexes: Vec<u8>,
     pub data: Vec<u8>,
 }
 
-#[derive(BorshDeserialize, BorshSerialize, Clone)]
+#[derive(BorshDeserialize, BorshSerialize, Clone, PartialEq)]
 pub struct MultisigMessageAddressTableLookup {
     pub account_key: Pubkey,
     pub writable_indexes: Vec<u8>,
