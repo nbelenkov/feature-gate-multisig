@@ -1,6 +1,6 @@
 # Feature Gate Multisig Tool
 
-CLI tool for creating and managing Solana feature gate multisigs using the Squads protocol. Enables collective governance over Solana feature activations and revocations.
+Manage Solana feature gates and upgrade existing programs with Squads multisigs.
 
 ## Installation
 
@@ -55,7 +55,7 @@ feature-gate-multisig-tool config
 | `create` | Create a new feature gate multisig with an activation proposal |
 | `show <address>` | Display multisig details, members, and proposal status |
 | `verify <address>` | Check program authenticity, feature state and owners on every configured network |
-| `propose` / `approve` / `reject` / `execute` | Act on a proposal non-interactively |
+| `propose` / `approve` / `reject` / `execute` | Create or act on a proposal |
 | `check-signer` | Confirm a keypair (including `usb://ledger`) can act on a multisig; signs nothing |
 | `config` | Show saved configuration |
 | `interactive` | Launch interactive menu (default) |
@@ -100,22 +100,69 @@ you can only reject it. Use the interactive **Reject** option to review the
 multisig and proposal index without supplying a feature type. The CLI refuses
 even a rejection if it cannot authenticate the transaction or proposal.
 
+## Program upgrades
+
+Use an existing Squads multisig. Its vault 0 must hold both the program
+upgrade authority and the buffer authority. Upload the binary with
+`solana program write-buffer`. Check the vault address with `show` before
+transferring buffer authority with `solana program set-buffer-authority`.
+
+Each signer needs the expected program ID and the SHA-256 of the exact release
+`.so`. Obtain them independently of the proposal. Run `sha256sum` on
+a trusted build machine and take just the digest to the signing device.
+The CLI hashes the entire buffer payload, including trailing zeros.
+
+```bash
+feature-gate-multisig-tool propose --kind upgrade --multisig "$MULTISIG" \
+  --program-id "$PROGRAM_ID" --buffer "$BUFFER" --sha256 "$SHA256"
+
+# Use the proposal index reported by show. Execute once the threshold is met.
+feature-gate-multisig-tool approve --kind upgrade --multisig "$MULTISIG" \
+  --program-id "$PROGRAM_ID" --index "$INDEX" --sha256 "$SHA256"
+
+feature-gate-multisig-tool execute --kind upgrade --multisig "$MULTISIG" \
+  --program-id "$PROGRAM_ID" --index "$INDEX" --sha256 "$SHA256"
+```
+
+For a parent vote, add `--voting-key "$PARENT"` to the child command.
+To resume, use the **parent** multisig and its proposal index with your own
+voting key. Keep the same program ID and digest. The original proposer must
+execute the parent transaction that creates the child proposal to pay rent.
+Any authorized executor can finish the subsequent votes and execution.
+
+Upgrades require explicit confirmation and refuse `--yes`. Rejection and
+parent votes that only authorize rejection work without a hash, even if the
+buffer is gone.
+
+```bash
+feature-gate-multisig-tool reject --kind upgrade --multisig "$MULTISIG" \
+  --program-id "$PROGRAM_ID" --index "$INDEX"
+```
+
+The CLI checks the live buffer through your RPC. The
+[loader-v3 upgrade](https://solana.com/developers/docs/core/programs/program-deployment)
+instruction names the buffer by address. It cannot enforce the digest on chain.
+Use a trusted RPC and keep the buffer unchanged through execution. Excess
+rent goes to vault 0.
+
 ## Interactive Mode
 
 > **See [docs/WORKFLOWS.md](docs/WORKFLOWS.md) for detailed step-by-step examples.**
 
 The interactive menu provides:
 - **Create new feature gate multisig** - guided setup with member collection
-- **Show / Verify feature gate multisig** - inspect any address
-- **Proposal Actions (Approve/Reject/Execute/Rekey/Revoke)** - act on proposals
+- **Show multisig details** - inspect a Squads multisig and its proposals
+- **Verify feature gate multisig** - check a feature gate across networks
+- **Proposal Actions (Create/Approve/Reject/Execute)** - act on proposals
 - **Show configuration** - view saved settings
 
 ### Proposal Actions
 
-Choosing **Create (Activate / Revoke / Rekey)** asks which transaction type:
+Choose **Create** to select an action.
 
 | Type | Effect |
 |---|---|
+| Upgrade Program | deploy a prepared loader-v3 buffer to an existing program |
 | Activate Feature Gate | queue a feature for activation at the next epoch boundary |
 | Revoke Feature Gate | close a **pending** activation and burn its lamports to the incinerator |
 | Rekey Multisig | **irreversible**: replaces every member with an unsignable dummy and sets threshold 1, so no proposal can ever pass again |
@@ -128,7 +175,7 @@ confirmation of the rejection.
 
 ## Proposal Structure
 
-When a multisig is created, one proposal is automatically generated:
+The feature gate `create` command generates one proposal automatically.
 
 | Index | Type | Purpose |
 |-------|------|---------|
