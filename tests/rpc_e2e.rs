@@ -73,6 +73,7 @@ fn full_permissions() -> Permissions {
 }
 
 struct Fixture {
+    second_parent_member: String,
     parent_multisigs: Vec<Pubkey>,
     parent_key_paths: Vec<String>,
     parent_vaults: Vec<Pubkey>,
@@ -103,6 +104,17 @@ fn build_fixture() -> Fixture {
     let mut parent_key_paths = Vec::new();
 
     let temp_dir: PathBuf = std::env::temp_dir();
+    let second = Keypair::new();
+    let second_path = temp_dir.join("parent_0_second.json");
+    std::fs::write(
+        &second_path,
+        serde_json::to_vec(&second.to_bytes().to_vec()).unwrap(),
+    )
+    .unwrap();
+    let sig = client
+        .request_airdrop(&second.pubkey(), 1_000_000_000)
+        .unwrap();
+    client.confirm_transaction(&sig).unwrap();
 
     for i in 0..3 {
         let creator = Keypair::new();
@@ -111,10 +123,16 @@ fn build_fixture() -> Fixture {
             .expect("request airdrop");
         client.confirm_transaction(&sig).expect("confirm airdrop");
 
-        let members = vec![Member {
+        let mut members = vec![Member {
             key: creator.pubkey(),
             permissions: full_permissions(),
         }];
+        if i == 0 {
+            members.push(Member {
+                key: second.pubkey(),
+                permissions: full_permissions(),
+            });
+        }
 
         let create_key = Keypair::new();
         let (multisig_pda, _signature) =
@@ -204,6 +222,7 @@ fn build_fixture() -> Fixture {
     parent_vaults.insert(1, eoa.pubkey());
 
     Fixture {
+        second_parent_member: second_path.to_string_lossy().into_owned(),
         parent_multisigs,
         parent_key_paths,
         parent_vaults,
@@ -302,8 +321,10 @@ fn rpc_e2e_1_activate_feature_gate() {
     println!("   Feature gate ID (vault): {}", fixture.child_vault);
 
     // Step 3: Approve the proposal using parent arrays (EOA at index 1)
-    let proposal_index = 1u64; // Activation proposal created by create_command
-    for i in 0..3 {
+    let proposal_index = 1u64;
+    resume_parent_approval(&client, fixture, proposal_index, TransactionKind::Activate);
+
+    for i in 1..3 {
         let voter = fixture.parent_multisigs[i];
         let keypair_path = &fixture.parent_key_paths[i];
 
@@ -868,8 +889,10 @@ fn rpc_e2e_6_rekey_feature_gate_multisig() {
         );
     }
 
-    // Approve using parent arrays (EOA at index 1)
-    for i in 0..3 {
+    // A rekey is a config transaction on the child, but its parent vote
+    // still executes as a vault transaction.
+    resume_parent_approval(&client, fixture, proposal_index, TransactionKind::Rekey);
+    for i in 1..3 {
         let voter = fixture.parent_multisigs[i];
         let keypair_path = &fixture.parent_key_paths[i];
 
@@ -1487,12 +1510,72 @@ fn propose_raw_vault_transaction(
     keypair_path: &str,
     instructions: &[solana_instruction::Instruction],
 ) -> u64 {
+    let inner = build_squads_transaction_message(vault, instructions, &[])
+        .expect("compile inner vault message");
+    propose_vault_message(client, multisig, keypair_path, inner)
+}
+
+fn resume_parent_approval(
+    client: &RpcClient,
+    fixture: &Fixture,
+    proposal_index: u64,
+    kind: TransactionKind,
+) {
+    // A different member resumes the first parent's vote on the child.
+    let parent = fixture.parent_multisigs[0];
+    let path = &fixture.parent_key_paths[0];
+    let voter = load_signer(&fixture.second_parent_member, "second member")
+        .unwrap()
+        .pubkey();
+    let vote = feature_gate_multisig_tool::utils::create_child_vote_approve_transaction_message(
+        fixture.child_multisig,
+        proposal_index,
+        get_vault_pda(&parent, 0).0,
+    )
+    .unwrap();
+    let parent_index = propose_vault_message(client, &parent, path, vote);
+    let act = |command, kind| {
+        proposal_command(
+            &fixture.config,
+            command,
+            ProposalCommandArgs {
+                multisig: parent,
+                kind,
+                voting_key: Some(voter),
+                keypair: Some(fixture.second_parent_member.clone()),
+                index: Some(parent_index),
+            },
+        )
+    };
+    let mismatch = act(ProposalCommand::Approve, TransactionKind::Revoke).unwrap_err();
+    assert!(mismatch
+        .to_string()
+        .contains(&fixture.child_multisig.to_string()));
+    let unattended = with_assume_yes(|| act(ProposalCommand::Approve, kind)).unwrap_err();
+    assert!(unattended.to_string().contains("explicit confirmation"));
+    assert!(with_assume_yes(|| act(ProposalCommand::Reject, kind)).is_err());
+    assert!(proposal_at(client, &parent, parent_index)
+        .approved
+        .is_empty());
+    act(ProposalCommand::Approve, kind).unwrap();
+    assert!(with_assume_yes(|| act(ProposalCommand::Execute, kind)).is_err());
+    act(ProposalCommand::Execute, kind).unwrap();
+    assert_eq!(
+        proposal_at(client, &fixture.child_multisig, proposal_index).approved,
+        vec![get_vault_pda(&parent, 0).0]
+    );
+}
+
+fn propose_vault_message(
+    client: &RpcClient,
+    multisig: &Pubkey,
+    keypair_path: &str,
+    inner: feature_gate_multisig_tool::squads::TransactionMessage,
+) -> u64 {
     let signer = load_signer(keypair_path, "proposer").expect("load proposer keypair");
     let state = fetch_squads_multisig(client, multisig, "multisig").expect("fetch multisig");
     let index = state.transaction_index + 1;
 
-    let inner = build_squads_transaction_message(vault, instructions, &[])
-        .expect("compile inner vault message");
     let blockhash = client.get_latest_blockhash().expect("blockhash");
     let (message, _tx_pda, _proposal_pda) = create_transaction_and_proposal_message(
         &signer.pubkey(),
@@ -1543,8 +1626,7 @@ fn proposal_at(client: &RpcClient, multisig: &Pubkey, index: u64) -> Proposal {
 ///
 /// This is the look-alike the byte-exact classifier exists for: every program id
 /// in the message is the System program, which a program-id-only classifier
-/// labelled `Activate`. It must classify as an unrecognized vault transaction,
-/// and `--yes` must refuse to stand in for the operator's decision about it.
+/// labelled `Activate`. Only an explicitly confirmed rejection is permitted.
 #[test]
 #[ignore = "requires a running surfpool validator; run via make test-surfpool"]
 fn rpc_e2e_12_system_lookalike_is_not_actionable_as_activate() {
@@ -1593,8 +1675,8 @@ fn rpc_e2e_12_system_lookalike_is_not_actionable_as_activate() {
         )
     };
 
-    // Under `--yes`, the unverified-proposal gate resolves to its `false`
-    // default and the action aborts instead of being force-approved.
+    // Even interactive confirmation cannot authorize an unsupported action.
+    assert!(approve_as_activate(0).is_err());
     let error = with_assume_yes(|| approve_as_activate(0).expect_err("approve must be refused"));
     let message = error.to_string();
     println!("✅ Refused with: {message}");
@@ -1621,12 +1703,29 @@ fn rpc_e2e_12_system_lookalike_is_not_actionable_as_activate() {
         "proposal should still be Active"
     );
     println!("✅ All-System look-alike was refused and left unapproved");
+    let reject = || {
+        proposal_command(
+            &config,
+            ProposalCommand::Reject,
+            ProposalCommandArgs {
+                multisig,
+                kind: TransactionKind::Activate,
+                voting_key: Some(eoa_pubkeys[0]),
+                keypair: Some(eoa_keypaths[0].clone()),
+                index: Some(index),
+            },
+        )
+    };
+    assert!(with_assume_yes(reject).is_err());
+    reject().unwrap();
+    assert_eq!(
+        proposal_at(&client, &multisig, index).rejected,
+        vec![eoa_pubkeys[0]]
+    );
 }
 
-/// Test 13: a proposal whose transaction account cannot be read establishes
-/// nothing, so it is refused outright rather than warned about. Unlike the
-/// unrecognized case this is not a decision the operator can be offered - there
-/// is no information to decide from - so E2E auto-confirm does not bypass it.
+/// Test 13: even explicit confirmation cannot authorize an action on an
+/// unreadable transaction account.
 #[test]
 #[ignore = "requires a running surfpool validator; run via make test-surfpool"]
 fn rpc_e2e_13_unreadable_proposal_is_refused() {
@@ -2238,8 +2337,7 @@ fn rpc_e2e_18_config_change_is_not_approvable_as_a_vault_transaction() {
     );
     println!("✅ Planted an AddMember config proposal at index {index}");
 
-    // Under `--yes`, approving it as an activation must not go through: the
-    // unverified-proposal gate resolves to its false default and aborts.
+    // The CLI must refuse approval before presenting a signing prompt.
     let error = with_assume_yes(|| {
         proposal_command(
             &config,
@@ -2549,4 +2647,75 @@ fn rpc_e2e_21_verify_fails_when_members_differ_from_expectation() {
         "error should be the verification failure, got: {unchecked}"
     );
     println!("✅ Refused when there was no expected signer set to check against");
+}
+
+#[test]
+#[ignore = "requires a running surfpool validator; run via make test-surfpool"]
+fn rpc_e2e_22_parent_can_only_reject_an_unsupported_child_change() {
+    init_test_env();
+    let client = RpcClient::new_with_commitment(rpc_url(), CommitmentConfig::confirmed());
+    wait_for_account(&client, &SQUADS_MULTISIG_PROGRAM_ID);
+    let (config, parent, vault, voters, paths) = setup_eoa_multisig(&client, "parent22", 2);
+    let creator = load_signer(&paths[0], "creator").unwrap();
+    let members = [creator.pubkey(), vault]
+        .into_iter()
+        .map(|key| Member {
+            key,
+            permissions: full_permissions(),
+        })
+        .collect();
+    let (child, _) = create_multisig(
+        rpc_url(),
+        creator.as_ref(),
+        &Keypair::new(),
+        members,
+        2,
+        None,
+    )
+    .unwrap();
+    let index = propose_raw_config_transaction(
+        &client,
+        &child,
+        &paths[0],
+        vec![ConfigAction::ChangeThreshold { new_threshold: 1 }],
+    );
+    let act = |command, multisig, index, voting_key, signer: usize| {
+        proposal_command(
+            &config,
+            command,
+            ProposalCommandArgs {
+                multisig,
+                kind: TransactionKind::Rekey,
+                voting_key: Some(voting_key),
+                keypair: Some(paths[signer].clone()),
+                index: Some(index),
+            },
+        )
+    };
+    for command in [ProposalCommand::Approve, ProposalCommand::Execute] {
+        let err = act(command, child, index, parent, 0).unwrap_err();
+        assert!(err.to_string().contains("Only rejection"));
+    }
+    let next = fetch_squads_multisig(&client, &parent, "parent")
+        .unwrap()
+        .transaction_index
+        + 1;
+    act(ProposalCommand::Reject, child, index, parent, 0).unwrap();
+    assert_eq!(
+        proposal_at(&client, &parent, next).approved,
+        vec![voters[0]]
+    );
+    // The second member authorizes only the parent's exact reject vote.
+    act(ProposalCommand::Approve, parent, next, voters[1], 1).unwrap();
+    act(ProposalCommand::Execute, parent, next, voters[1], 1).unwrap();
+    let result = proposal_at(&client, &child, index);
+    assert_eq!(result.rejected, vec![vault]);
+    assert!(result.approved.is_empty());
+    assert!(matches!(result.status, ProposalStatus::Rejected { .. }));
+    assert_eq!(
+        fetch_squads_multisig(&client, &child, "child")
+            .unwrap()
+            .threshold,
+        2
+    );
 }
