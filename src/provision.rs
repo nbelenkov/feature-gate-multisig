@@ -305,6 +305,17 @@ fn is_transient_rpc_error(err: &ClientError) -> bool {
     }
 }
 
+fn preflight_failure(err: &ClientError) -> Option<&str> {
+    match &*err.kind {
+        ClientErrorKind::RpcError(RpcError::RpcResponseError {
+            message,
+            data: RpcResponseErrorData::SendTransactionPreflightFailure(_),
+            ..
+        }) => Some(message),
+        _ => None,
+    }
+}
+
 pub fn send_and_confirm_transaction(
     transaction: &VersionedTransaction,
     rpc_client: &RpcClient,
@@ -317,8 +328,9 @@ pub fn send_and_confirm_transaction(
         ..Default::default()
     };
 
-    // Send, retrying only transient node/network errors. A preflight failure is a
-    // deterministic program error, so surface its logs and fail immediately.
+    // Send, retrying transient node/network errors. A failed simulation gets a few
+    // retries too: a node behind a load balancer may not have caught up with the
+    // blockhash or with an account the previous transaction created.
     let mut signature = None;
     let mut last_send_err = None;
     for attempt in 0..MAX_TX_RETRIES {
@@ -328,6 +340,17 @@ pub fn send_and_confirm_transaction(
                 break;
             }
             Err(err) => {
+                if let Some(reason) =
+                    preflight_failure(&err).filter(|_| attempt < MAX_PREFLIGHT_RETRIES)
+                {
+                    println!(
+                        "{}; retrying in case the RPC node is behind",
+                        crate::output::scrub(reason).bright_yellow()
+                    );
+                    let delay = BASE_RETRY_DELAY_MS * 2_u64.pow(attempt as u32);
+                    std::thread::sleep(Duration::from_millis(delay));
+                    continue;
+                }
                 if let ClientErrorKind::RpcError(RpcError::RpcResponseError {
                     data:
                         RpcResponseErrorData::SendTransactionPreflightFailure(
@@ -1133,6 +1156,156 @@ mod tests {
     use super::*;
     use crate::squads::CompiledInstruction;
     use borsh::BorshDeserialize;
+    use serde_json::{json, Value};
+    use solana_system_interface::instruction::transfer;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    /// Answers each request with the next scripted reply and records the methods called.
+    fn scripted_rpc(replies: Vec<Value>) -> (RpcClient, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let methods = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&methods);
+        std::thread::spawn(move || {
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let body = loop {
+                    let read = stream.read(&mut chunk).unwrap();
+                    assert!(read > 0, "client closed before sending a full request");
+                    raw.extend_from_slice(&chunk[..read]);
+                    if let Some(body) = request_body(&raw) {
+                        break body;
+                    }
+                };
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                let method = request["method"].as_str().unwrap().to_string();
+                recorded.lock().unwrap().push(method);
+                let reply = reply.to_string();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    reply.len()
+                );
+                stream.write_all(head.as_bytes()).unwrap();
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        (create_rpc_client(&url), methods)
+    }
+
+    fn request_body(raw: &[u8]) -> Option<Vec<u8>> {
+        let header_end = raw.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+        let headers = std::str::from_utf8(&raw[..header_end])
+            .ok()?
+            .to_ascii_lowercase();
+        let length: usize = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))?
+            .trim()
+            .parse()
+            .ok()?;
+        let body = raw.get(header_end..header_end + length)?;
+        Some(body.to_vec())
+    }
+
+    fn signed_transfer() -> VersionedTransaction {
+        let payer = Keypair::new();
+        let instruction = transfer(&payer.pubkey(), &Pubkey::new_unique(), 1);
+        let message =
+            Message::try_compile(&payer.pubkey(), &[instruction], &[], Hash::default()).unwrap();
+        VersionedTransaction::try_new(VersionedMessage::V0(message), &[&payer as &dyn Signer])
+            .unwrap()
+    }
+
+    fn result(value: Value) -> Value {
+        json!({ "jsonrpc": "2.0", "id": 1, "result": value })
+    }
+
+    fn simulation_failed() -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {
+                "code": -32002,
+                "message": "Transaction simulation failed: custom program error: 0xbc4",
+                "data": {
+                    "err": { "InstructionError": [0, { "Custom": 3012 }] },
+                    "logs": ["Program log: AnchorError: AccountNotInitialized"]
+                }
+            }
+        })
+    }
+
+    fn confirmed() -> Value {
+        result(json!({
+            "context": { "slot": 100 },
+            "value": [{
+                "slot": 100,
+                "confirmations": 1,
+                "err": null,
+                "status": { "Ok": null },
+                "confirmationStatus": "confirmed"
+            }]
+        }))
+    }
+
+    #[test]
+    fn simulation_failure_is_retried_until_the_node_catches_up() {
+        let transaction = signed_transfer();
+        let signature = transaction.signatures[0].to_string();
+        let (client, methods) = scripted_rpc(vec![
+            simulation_failed(),
+            simulation_failed(),
+            result(json!(signature)),
+            confirmed(),
+        ]);
+
+        let sent = send_and_confirm_transaction(&transaction, &client).unwrap();
+
+        assert_eq!(sent, signature);
+        assert_eq!(
+            *methods.lock().unwrap(),
+            [
+                "sendTransaction",
+                "sendTransaction",
+                "sendTransaction",
+                "getSignatureStatuses"
+            ]
+        );
+    }
+
+    #[test]
+    fn simulation_failure_that_persists_is_reported() {
+        let replies = vec![simulation_failed(); MAX_PREFLIGHT_RETRIES + 2];
+        let (client, methods) = scripted_rpc(replies);
+
+        let err = send_and_confirm_transaction(&signed_transfer(), &client)
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("-32002"), "got: {err}");
+        assert_eq!(methods.lock().unwrap().len(), MAX_PREFLIGHT_RETRIES + 1);
+    }
+
+    #[test]
+    fn other_send_errors_are_not_retried() {
+        let rejected = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": { "code": -32602, "message": "Invalid params" }
+        });
+        let (client, methods) = scripted_rpc(vec![rejected.clone(), rejected]);
+
+        let err = send_and_confirm_transaction(&signed_transfer(), &client)
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("-32602"), "got: {err}");
+        assert_eq!(methods.lock().unwrap().len(), 1);
+    }
 
     fn create_test_transaction_message() -> TransactionMessage {
         use crate::feature_gate_program::activate_feature_funded;
