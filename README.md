@@ -92,14 +92,13 @@ your config. With neither it says so, and fails on mainnet. Keep config
 `members` equal to the agreed signer set and `verify` catches a swapped, added,
 or removed owner.
 
-`propose`, `approve`, `reject`, and `execute` print the action, multisig,
-feature gate, and network before signing; `--yes` does not suppress this. They
-also refuse up front when the proposal's status or staleness means the action
-cannot succeed.
+`--yes` keeps the signing summary visible and takes the default answer at
+each prompt. Rekeying a multisig requires explicit confirmation.
 
-`--yes` resolves each confirmation to its default answer. It does not force an
-action through: a proposal this tool cannot classify, and any config change
-(membership or threshold), abort under `--yes` and need an interactive decision.
+If the CLI can authenticate a Squads transaction but cannot verify its action,
+you can only reject it. Use the interactive **Reject** option to review the
+multisig and proposal index without supplying a feature type. The CLI refuses
+even a rejection if it cannot authenticate the transaction or proposal.
 
 ## Interactive Mode
 
@@ -121,11 +120,11 @@ Choosing **Create (Activate / Revoke / Rekey)** asks which transaction type:
 | Revoke Feature Gate | close a **pending** activation and burn its lamports to the incinerator |
 | Rekey Multisig | **irreversible**: replaces every member with an unsignable dummy and sets threshold 1, so no proposal can ever pass again |
 
-Approve, Reject and Execute act on proposals that already exist. The
-interactive picker reads each proposal's kind from its on-chain transaction;
-the CLI subcommands still require `--kind`, and refuse to act when it does not
-match the on-chain transaction, so an existing proposal cannot be mislabelled
-either way.
+Approve, Reject and Execute act on existing proposals. The interactive picker
+reads the action from the on-chain transaction. The CLI subcommands require
+`--kind` and check it against recognized actions. For unsupported actions,
+the CLI warns that it cannot verify the supplied type and requires explicit
+confirmation of the rejection.
 
 ## Proposal Structure
 
@@ -175,6 +174,15 @@ proposal, approve it, execute it - and only the execute reaches the child. So on
 activation is six, and a revoke drill is fifteen. The CLI prompts for all three
 in sequence; interrupting between them leaves a half-finished parent proposal
 and the child untouched.
+
+To act on an existing parent proposal, use the parent's address and proposal
+index with the child's `--kind`. Check both multisig addresses and proposal
+indices before confirming. These commands require explicit confirmation and
+abort under `--yes`.
+
+For an unsupported child action, use the interactive menu. Parent members
+can approve and execute a verified vote to **reject** that child proposal.
+This authorizes only the rejection. The CLI supports two multisig levels.
 
 The CLI will display the required PDA if misconfigured. See [Parent Multisig Voting workflow](docs/WORKFLOWS.md#3-activating-a-feature-parent-multisig-voting) for detailed steps.
 
