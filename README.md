@@ -11,6 +11,10 @@ version and checksum.
 Requires a Rust toolchain ([rustup](https://rustup.rs)), and `libudev-dev` +
 `pkg-config` on Linux (for hardware-wallet support).
 
+The CLI signs Solana v1 transactions only. Confirm that your RPC and signer
+support v1 before switching. Pending Squads proposals keep their addresses,
+indices and votes.
+
 To check hardware-wallet support in your build: any command against a
 `usb://ledger` fee payer with no device plugged in must fail with "no device
 found", not "hidapi crate compilation disabled" (Ledger signing cannot work in
@@ -316,16 +320,9 @@ cargo test
 make test-surfpool
 ```
 
-### E2E Setup
-
-```bash
-# Install surfpool
-curl -sL https://run.surfpool.run/ | bash
-# Or: brew install txtx/taps/surfpool
-
-# Run tests
-make test-surfpool
-```
+Use the [Surfpool release pinned in CI](.github/workflows/ci.yml). The upgrade
+tests use the associated token program bundled with that release as the
+upgrade binary and check its SHA-256.
 
 ## License
 

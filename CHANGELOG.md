@@ -5,6 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- The CLI signs Solana v1 transactions. Existing Squads proposals can still be
+  approved and executed. RPC endpoints and hardware wallets must support v1.
+- The Rust builders `create_transaction_and_proposal_message`,
+  `create_vote_proposal_message`, `create_execute_transaction_message` and
+  `create_execute_config_transaction_message` now return v1 messages.
+- `create_multisig` and `create_transaction_and_proposal_message` use fixed
+  budgets. The Rust fee and compute overrides and `DEFAULT_PRIORITY_FEE`
+  have been removed. CLI priority fees remain 250 lamports for multisig
+  creation and 1,500 lamports for vault proposal creation.
+
 ## [0.6.0] - 2026-11-04
 
 ### Added
