@@ -3228,3 +3228,48 @@ fn rpc_e2e_27_create_multisig_above_v0_size_limit() {
     let state = fetch_squads_multisig(&client, &multisig, "multisig").unwrap();
     assert_eq!(state.members, members);
 }
+
+#[test]
+#[ignore = "requires a running surfpool validator; run via make test-surfpool"]
+fn rpc_e2e_28_vanity_creation_matches_both_addresses() {
+    init_test_env();
+    let client = RpcClient::new_with_commitment(rpc_url(), CommitmentConfig::confirmed());
+    wait_for_account(&client, &SQUADS_MULTISIG_PROGRAM_ID);
+    let (config, _, _, members, _) = setup_eoa_multisig(&client, "vanity", 2);
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_feature-gate-multisig-tool"))
+        .env("NO_COLOR", "1")
+        .args([
+            "create",
+            "--multisig-starts-with",
+            "A",
+            "--feature-gate-starts-with",
+            "B",
+            "--num-threads",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        out.status.success(),
+        "{stdout} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let multisig: Pubkey = stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Feature Gate Multisig: "))
+        .expect("multisig address")
+        .parse()
+        .unwrap();
+    let vault = get_vault_pda(&multisig, 0).0;
+    assert!(multisig.to_string().starts_with('A'));
+    assert!(vault.to_string().starts_with('B'));
+    let state = fetch_squads_multisig(&client, &multisig, "multisig").unwrap();
+    assert_eq!(state.threshold, config.threshold);
+    assert!(members
+        .iter()
+        .all(|key| state.members.iter().any(|m| m.key == *key)));
+    assert_eq!(proposal_at(&client, &multisig, 1).transaction_index, 1);
+    assert!(client.get_balance(&vault).unwrap() > 0);
+}
