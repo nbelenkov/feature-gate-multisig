@@ -203,7 +203,7 @@ struct ProposalActionArgs {
     /// Prepared upgrade buffer controlled by vault 0 (required for propose)
     #[arg(long, value_parser = crate::utils::parse_pubkey_arg)]
     buffer: Option<Pubkey>,
-    /// Independent SHA-256 of the exact .so bytes for a program upgrade
+    /// Program hash from `solana-verify get-executable-hash <release.so>` (ignores trailing zeros)
     #[arg(long)]
     sha256: Option<String>,
     #[arg(

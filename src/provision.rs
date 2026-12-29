@@ -320,6 +320,25 @@ pub fn send_and_confirm_transaction(
     transaction: &VersionedTransaction,
     rpc_client: &RpcClient,
 ) -> eyre::Result<String> {
+    send_and_confirm_with_slot(transaction, rpc_client).map(|(signature, _)| signature)
+}
+
+pub(crate) fn send_and_confirm_with_slot(
+    transaction: &VersionedTransaction,
+    rpc_client: &RpcClient,
+) -> eyre::Result<(String, u64)> {
+    send_and_confirm_with_timeout(
+        transaction,
+        rpc_client,
+        Duration::from_millis(CONFIRMATION_TIMEOUT_MS),
+    )
+}
+
+fn send_and_confirm_with_timeout(
+    transaction: &VersionedTransaction,
+    rpc_client: &RpcClient,
+    timeout: Duration,
+) -> eyre::Result<(String, u64)> {
     let config = RpcSendTransactionConfig {
         skip_preflight: false,
         preflight_commitment: Some(rpc_client.commitment().commitment),
@@ -397,12 +416,24 @@ pub fn send_and_confirm_transaction(
     // Poll for confirmation until the timeout, tolerating transient polling errors.
     let confirmation_start = std::time::Instant::now();
     loop {
-        match rpc_client.get_signature_status(&signature) {
-            Ok(Some(Ok(()))) => return Ok(signature.to_string()),
-            Ok(Some(Err(e))) => {
-                return Err(eyre!("Transaction {} failed on-chain: {}", signature, e))
+        match rpc_client.get_signature_statuses(&[signature]) {
+            Ok(response) => {
+                // The RPC context slot may be later than the transaction's own slot.
+                match response.value.as_slice() {
+                    [Some(status)] if status.satisfies_commitment(rpc_client.commitment()) => {
+                        if let Some(e) = status.err.as_ref().or(status.status.as_ref().err()) {
+                            return Err(eyre!("Transaction {} failed on-chain: {}", signature, e));
+                        }
+                        return Ok((signature.to_string(), status.slot));
+                    }
+                    [_] => {}
+                    _ => {
+                        return Err(eyre!(
+                            "Invalid confirmation response for transaction {signature}"
+                        ))
+                    }
+                }
             }
-            Ok(None) => {}
             Err(err) if !is_transient_rpc_error(&err) => {
                 return Err(eyre!(
                     "Failed to confirm transaction {}: {}",
@@ -413,14 +444,14 @@ pub fn send_and_confirm_transaction(
             Err(_) => {}
         }
 
-        if confirmation_start.elapsed().as_millis() as u64 > CONFIRMATION_TIMEOUT_MS {
+        if confirmation_start.elapsed() >= timeout {
             // A timeout is not a rejection - the transaction may still land.
             // Rerunning blindly would allocate a second proposal at the next index.
             return Err(eyre!(
-                "Transaction {} was not confirmed within {}ms. It may still have landed: \
-                 check the signature before rerunning, or a repeat will create a duplicate.",
+                "Transaction {} was not confirmed within {}ms. It may still land. \
+                 Check the signature and on-chain state before retrying.",
                 signature,
-                CONFIRMATION_TIMEOUT_MS
+                timeout.as_millis()
             ));
         }
         std::thread::sleep(Duration::from_millis(CONFIRMATION_POLL_INTERVAL_MS));
@@ -1250,6 +1281,51 @@ mod tests {
                 "confirmationStatus": "confirmed"
             }]
         }))
+    }
+
+    #[test]
+    fn confirmation_returns_execution_slot_even_when_rpc_is_ahead() {
+        let tx = signed_transfer();
+        let signature = tx.signatures[0].to_string();
+        let mut reply = confirmed();
+        reply["result"]["context"]["slot"] = json!(105);
+        let (client, _) = scripted_rpc(vec![result(json!(signature)), reply]);
+        assert_eq!(
+            send_and_confirm_with_slot(&tx, &client).unwrap(),
+            (signature, 100)
+        );
+    }
+
+    #[test]
+    fn confirmation_timeout_preserves_signature_for_recovery_without_resending() {
+        let tx = signed_transfer();
+        let signature = tx.signatures[0];
+        let (client, methods) = scripted_rpc(vec![
+            result(json!(signature.to_string())),
+            result(json!({"context": {"slot": 99}, "value": [null]})),
+            confirmed(),
+        ]);
+
+        let error = send_and_confirm_with_timeout(&tx, &client, Duration::ZERO)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(&signature.to_string()), "{error}");
+        assert!(error.contains("It may still land"), "{error}");
+        assert!(error.contains("before retrying"), "{error}");
+
+        // The operator can resolve the original signature after the timeout.
+        assert_eq!(
+            client.get_signature_status(&signature).unwrap(),
+            Some(Ok(()))
+        );
+        assert_eq!(
+            *methods.lock().unwrap(),
+            [
+                "sendTransaction",
+                "getSignatureStatuses",
+                "getSignatureStatuses"
+            ]
+        );
     }
 
     #[test]

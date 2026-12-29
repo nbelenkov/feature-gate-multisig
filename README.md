@@ -107,10 +107,16 @@ upgrade authority and the buffer authority. Upload the binary with
 `solana program write-buffer`. Check the vault address with `show` before
 transferring buffer authority with `solana program set-buffer-authority`.
 
-Each signer needs the expected program ID and the SHA-256 of the exact release
-`.so`. Obtain them independently of the proposal. Run `sha256sum` on
-a trusted build machine and take just the digest to the signing device.
-The CLI hashes the entire buffer payload, including trailing zeros.
+Obtain the expected program ID and program hash independently of the proposal.
+On a trusted build machine, run the following command on the reviewed release.
+
+```bash
+solana-verify get-executable-hash "$RELEASE_SO"
+```
+
+Take the printed digest to the signing device as `SHA256`. The CLI follows
+`solana-verify` and ignores trailing zero bytes when hashing the buffer and
+the deployed program. A raw `sha256sum` checksum can differ.
 
 ```bash
 feature-gate-multisig-tool propose --kind upgrade --multisig "$MULTISIG" \
@@ -139,11 +145,27 @@ feature-gate-multisig-tool reject --kind upgrade --multisig "$MULTISIG" \
   --program-id "$PROGRAM_ID" --index "$INDEX"
 ```
 
-The CLI checks the live buffer through your RPC. The
+The CLI rechecks the live buffer through your RPC just before signing the
+execution transaction. The
 [loader-v3 upgrade](https://solana.com/developers/docs/core/programs/program-deployment)
 instruction names the buffer by address. It cannot enforce the digest on chain.
 Use a trusted RPC and keep the buffer unchanged through execution. Excess
 rent goes to vault 0.
+
+After the upgrade transaction confirms, the CLI checks that the deployed
+program hash matches `--sha256`, vault 0 still holds authority, and the
+deployment slot matches the transaction slot. It allows a lagging RPC
+30 seconds to catch up.
+
+If confirmation times out, the upgrade may still land and the CLI skips
+deployment verification. Check the printed signature before retrying.
+If deployment verification fails, the upgrade has already executed.
+In either case, once you confirm execution, compare the deployed hash
+with `$SHA256` on the same cluster.
+
+```bash
+solana-verify get-program-hash --url "$RPC_URL" "$PROGRAM_ID"
+```
 
 ## Interactive Mode
 

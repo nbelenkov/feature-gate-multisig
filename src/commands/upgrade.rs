@@ -1,9 +1,10 @@
 //! Loader-v3 upgrades from an existing buffer. The Squads vault is both the
 //! signing authority and the recipient of any excess lamports.
 
+use crate::output::Output;
 use crate::provision::build_squads_transaction_message;
 use crate::squads::{TransactionMessage, VaultTransactionMessage};
-use crate::verification::{hex_lower, parse_programdata, BPF_LOADER_UPGRADEABLE_ID as LOADER};
+use crate::verification::{parse_programdata, program_hash, BPF_LOADER_UPGRADEABLE_ID as LOADER};
 use eyre::{ensure, eyre, Result, WrapErr};
 use solana_instruction::{AccountMeta, Instruction};
 use solana_pubkey::Pubkey;
@@ -61,7 +62,12 @@ impl Upgrade {
 
     /// Read all three accounts from the same bank. The loader checks authority
     /// at execution but does not commit to a hash of the buffer contents.
-    pub(super) fn verify(self, rpc: &RpcClient, vault: Pubkey, expected: &str) -> Result<usize> {
+    pub(super) fn verify<'a>(
+        self,
+        rpc: &RpcClient,
+        vault: Pubkey,
+        expected: &'a str,
+    ) -> Result<VerifiedUpgrade<'a>> {
         let programdata = self.programdata();
         let accounts = rpc
             .get_multiple_accounts(&[self.program, programdata, self.buffer])
@@ -81,14 +87,98 @@ impl Upgrade {
             buffer.owner == LOADER && !buffer.executable,
             "Invalid buffer owner or executable flag"
         );
-        verify_data(
+        let len = verify_data(
             &program.data,
             &data.data,
             &buffer.data,
             programdata,
             vault,
             expected,
-        )
+        )?;
+        Ok(VerifiedUpgrade {
+            target: self,
+            vault,
+            expected,
+            len,
+        })
+    }
+}
+
+/// The loader consumes the buffer. Verify ProgramData against the signer's
+/// original program hash after execution.
+pub(super) struct VerifiedUpgrade<'a> {
+    target: Upgrade,
+    vault: Pubkey,
+    pub(super) expected: &'a str,
+    len: usize,
+}
+
+impl VerifiedUpgrade<'_> {
+    pub(super) fn reverify(&self, rpc: &RpcClient) -> Result<()> {
+        self.target.verify(rpc, self.vault, self.expected)?;
+        Output::info("Reverified upgrade buffer before execution.");
+        Ok(())
+    }
+
+    pub(super) fn verify_deployment(&self, rpc: &RpcClient, slot: u64) -> Result<()> {
+        use crate::constants::{
+            CONFIRMATION_POLL_INTERVAL_MS, CONFIRMATION_TIMEOUT_MS, MAX_ACCOUNT_RETRIES,
+        };
+        use std::time::{Duration, Instant};
+
+        let address = self.target.programdata();
+        // A load-balanced endpoint can lag behind the node that confirmed the transaction.
+        let deadline = Instant::now() + Duration::from_millis(CONFIRMATION_TIMEOUT_MS);
+        let mut errors = 0;
+        let response = loop {
+            let response = rpc.get_account_with_commitment(&address, rpc.commitment());
+            let retry = match &response {
+                Ok(r) => r.context.slot < slot,
+                Err(_) => {
+                    errors += 1;
+                    errors < MAX_ACCOUNT_RETRIES
+                }
+            };
+            if !retry || Instant::now() >= deadline {
+                break response.wrap_err_with(|| format!("Cannot read ProgramData {address}"))?;
+            }
+            std::thread::sleep(Duration::from_millis(CONFIRMATION_POLL_INTERVAL_MS));
+        };
+        ensure!(
+            response.context.slot >= slot,
+            "RPC is at slot {}, behind execution slot {slot}",
+            response.context.slot
+        );
+        let data = response
+            .value
+            .ok_or_else(|| eyre!("Missing ProgramData {address}"))?;
+        ensure!(
+            data.owner == LOADER && !data.executable,
+            "Invalid ProgramData account {address}"
+        );
+        self.check_deployed_bytes(&data.data, slot)?;
+        Output::field("Verified deployed SHA-256", self.expected);
+        Output::field("Verified upgrade authority", &self.vault.to_string());
+        Output::field("Verified deployment slot", &slot.to_string());
+        Ok(())
+    }
+
+    fn check_deployed_bytes(&self, data: &[u8], slot: u64) -> Result<()> {
+        let (deployed_slot, authority, bytes) = parse_programdata(data)?;
+        ensure!(
+            deployed_slot == slot,
+            "ProgramData slot {deployed_slot} differs from execution slot {slot}"
+        );
+        ensure!(
+            authority == Some(self.vault),
+            "Deployed upgrade authority differs from vault {}",
+            self.vault
+        );
+        ensure!(
+            program_hash(bytes).eq_ignore_ascii_case(self.expected),
+            "Deployed SHA-256 mismatch"
+        );
+        Ok(())
     }
 }
 
@@ -104,7 +194,7 @@ fn verify_data(
         program.strip_prefix(&2u32.to_le_bytes()) == Some(programdata.as_ref()),
         "Program does not reference its derived ProgramData account"
     );
-    let (authority, deployed) = parse_programdata(data)?;
+    let (_, authority, deployed) = parse_programdata(data)?;
     ensure!(
         authority == Some(vault),
         "Program upgrade authority must be vault {vault}"
@@ -122,10 +212,9 @@ fn verify_data(
         payload.len() <= deployed.len(),
         "Buffer exceeds ProgramData capacity. Extend the program before upgrading."
     );
-    let actual = hex_lower(&solana_sha256_hasher::hash(payload).to_bytes());
     ensure!(
-        actual.eq_ignore_ascii_case(expected),
-        "Buffer SHA-256 mismatch. Check the buffer and independently verify the release binary."
+        program_hash(payload).eq_ignore_ascii_case(expected),
+        "Buffer SHA-256 mismatch. Check the buffer and run `solana-verify get-executable-hash` on the trusted release binary."
     );
     Ok(payload.len())
 }
@@ -159,9 +248,8 @@ impl UpgradeRequest {
         multisig: Pubkey,
         target: Upgrade,
         rejecting: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<VerifiedUpgrade<'_>>> {
         use super::transaction_generation::confirm_action;
-        use crate::output::Output;
         use crate::verification::{program_warnings, verify_squads_program};
 
         self.check_target(target)?;
@@ -172,11 +260,12 @@ impl UpgradeRequest {
         Output::field("Upgrade authority and rent recipient", &vault.to_string());
         let ms = crate::provision::fetch_squads_multisig(rpc, &multisig, "upgrade multisig")?;
         warn_about_multisig(multisig, &ms);
-        if rejecting {
+        let verified = if rejecting {
             Output::info("Rejection only. No binary verification is required.");
+            None
         } else {
             let expected = self.sha256.as_deref().ok_or_else(|| {
-                eyre!("Supply --sha256 from the independently verified release binary")
+                eyre!("Supply --sha256 from `solana-verify get-executable-hash` on the trusted release binary")
             })?;
             ensure!(
                 expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -188,15 +277,16 @@ impl UpgradeRequest {
                 "Squads verification failed. {}",
                 warnings.join(" ")
             );
-            let len = target.verify(rpc, vault, expected)?;
+            let verified = target.verify(rpc, vault, expected)?;
             Output::field("Verified buffer SHA-256", expected);
-            Output::field("Program bytes", &len.to_string());
-        }
+            Output::field("Buffer payload bytes", &verified.len.to_string());
+            Some(verified)
+        };
         ensure!(
             confirm_action("Confirm this program upgrade action?", false),
             "Program upgrade action requires explicit confirmation"
         );
-        Ok(())
+        Ok(verified)
     }
 }
 
@@ -209,6 +299,116 @@ pub(super) fn warn_about_multisig(address: Pubkey, ms: &crate::squads::Multisig)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // solana-verify get-executable-hash on b"\x7fELFt\0st\0\0".
+    const DIGEST: &str = "013ee22f4772103ce3bd5ec9d581ac66ce387f9876031debe6cba68a174bb818";
+
+    fn deployment_rpc(slots: &[u64]) -> RpcClient {
+        use serde_json::json;
+        use solana_rpc_client_api::request::RpcRequest;
+
+        // ProgramData at slot 1, authority [7; 32], ELF matching DIGEST.
+        let data = "AwAAAAEAAAAAAAAAAQcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHf0VMRnQAc3QAAA==";
+        let replies = slots.iter().map(|slot| {
+            let account = (*slot >= 1).then(|| {
+                json!({
+                    "lamports": 1, "data": [data, "base64"], "owner": LOADER.to_string(),
+                    "executable": false, "rentEpoch": 1
+                })
+            });
+            (
+                RpcRequest::GetAccountInfo,
+                json!({"context": {"slot": slot}, "value": account}),
+            )
+        });
+        RpcClient::new_mock_with_mocks_map("succeeds", replies.collect())
+    }
+
+    fn verified_upgrade(expected: &str) -> VerifiedUpgrade<'_> {
+        VerifiedUpgrade {
+            target: Upgrade {
+                program: Pubkey::new_unique(),
+                buffer: Pubkey::new_unique(),
+            },
+            vault: Pubkey::new_from_array([7; 32]),
+            expected,
+            len: 10,
+        }
+    }
+
+    #[test]
+    fn deployment_waits_for_rpc_to_reach_execution_slot() {
+        verified_upgrade(DIGEST)
+            .verify_deployment(&deployment_rpc(&[0, 0, 0, 2]), 1)
+            .unwrap();
+    }
+
+    #[test]
+    fn failed_verification_reports_confirmed_execution_and_cause() {
+        use super::super::transaction_generation::send_vault_execution;
+        use solana_keypair::Keypair;
+        use solana_message::{v0::Message, VersionedMessage};
+        use solana_rpc_client_api::request::RpcRequest;
+        use solana_signer::Signer;
+        use solana_transaction::versioned::VersionedTransaction;
+
+        let payer = Keypair::new();
+        let msg = Message::try_compile(&payer.pubkey(), &[], &[], Default::default()).unwrap();
+        let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &[&payer]).unwrap();
+        let unreadable = RpcClient::new_mock_with_mocks_map(
+            "succeeds",
+            (0..crate::constants::MAX_ACCOUNT_RETRIES)
+                .map(|_| (RpcRequest::GetAccountInfo, serde_json::Value::Null))
+                .collect(),
+        );
+        for (rpc, cause) in [
+            (deployment_rpc(&[1]), "Deployed SHA-256 mismatch"),
+            (unreadable, "AccountNotFound"),
+        ] {
+            let wrong_hash = "0".repeat(64);
+            let error =
+                send_vault_execution(&rpc, &tx, "Proposal", Some(verified_upgrade(&wrong_hash)))
+                    .unwrap_err()
+                    .to_string();
+            assert!(error.contains("Upgrade executed at slot 1"), "{error}");
+            assert!(error.contains(&tx.signatures[0].to_string()), "{error}");
+            assert!(error.contains(cause), "{error}");
+        }
+    }
+
+    #[test]
+    fn deployment_checks_program_hash_slot_and_authority() {
+        let binary = b"\x7fELFt\0st\0\0";
+        let digest = DIGEST.to_uppercase();
+        let verified = verified_upgrade(&digest);
+        let slot = 0x1234_u64;
+        let mut data = [
+            3u32.to_le_bytes().as_slice(),
+            &slot.to_le_bytes(),
+            &[1],
+            verified.vault.as_ref(),
+            binary,
+        ]
+        .concat();
+        verified.check_deployed_bytes(&data, slot).unwrap();
+        verified
+            .check_deployed_bytes(&data[..data.len() - 2], slot)
+            .unwrap();
+        assert!(verified
+            .check_deployed_bytes(&data[..data.len() - 3], slot)
+            .is_err());
+        data.extend_from_slice(&[0; 8]);
+        verified.check_deployed_bytes(&data, slot).unwrap();
+        assert!(verified.check_deployed_bytes(&data, slot + 1).is_err());
+        for offset in [0, 12, 13, 45, 45 + binary.len() - 1, data.len() - 1] {
+            let mut changed = data.clone();
+            changed[offset] ^= 1;
+            assert!(
+                verified.check_deployed_bytes(&changed, slot).is_err(),
+                "offset {offset}"
+            );
+        }
+    }
 
     #[test]
     fn recognizes_only_the_exact_upgrade_for_this_vault() {
@@ -243,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    fn verifies_program_link_authorities_capacity_and_exact_bytes() {
+    fn verifies_program_link_authorities_capacity_and_program_hash() {
         let vault = Pubkey::new_unique();
         let address = Pubkey::new_unique();
         let program = [2u32.to_le_bytes().as_slice(), address.as_ref()].concat();
@@ -255,17 +455,19 @@ mod tests {
             &[0; 10],
         ]
         .concat();
-        let payload = b"\x7fELFtest\0";
+        let payload = b"\x7fELFt\0st\0";
         let buffer = [1u32.to_le_bytes().as_slice(), &[1], vault.as_ref(), payload].concat();
-        let digest = hex_lower(&solana_sha256_hasher::hash(payload).to_bytes());
-        let verify = |p: &[u8], d: &[u8], b: &[u8]| verify_data(p, d, b, address, vault, &digest);
+        let verify = |p: &[u8], d: &[u8], b: &[u8]| verify_data(p, d, b, address, vault, DIGEST);
         assert_eq!(verify(&program, &data, &buffer).unwrap(), payload.len());
-        let error = verify_data(&program, &data, &buffer, address, vault, &"0".repeat(64))
+        // A raw file checksum must not be accepted as an alternative.
+        let raw = "de2c80b79a5cc2cc780cdc0dfccb299383d805ff52bf28da9d058a645bfdad37";
+        let error = verify_data(&program, &data, &buffer, address, vault, raw)
             .unwrap_err()
             .to_string();
         assert!(error.contains("SHA-256 mismatch"));
-        assert!(!error.contains(&digest));
-        assert!(verify(&program, &data, &buffer[..buffer.len() - 1]).is_err());
+        assert!(!error.contains(DIGEST));
+        assert!(verify(&program, &data, &buffer[..buffer.len() - 1]).is_ok());
+        assert!(verify(&program, &data, &buffer[..buffer.len() - 2]).is_err());
         assert!(verify(&program, &data, &buffer[..36]).is_err());
         assert!(verify(&program, &data[..44], &buffer).is_err());
         assert!(verify(&program, &data[..data.len() - 2], &buffer).is_err());

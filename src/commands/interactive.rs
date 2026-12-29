@@ -232,7 +232,7 @@ fn prompt_upgrade(buffer: Option<Pubkey>, rejecting: bool) -> Result<Intent> {
         None
     } else {
         Some(
-            Text::new("Expected SHA-256 of the release .so:")
+            Text::new("Expected program SHA-256 (solana-verify get-executable-hash):")
                 .prompt()?
                 .trim()
                 .to_owned(),

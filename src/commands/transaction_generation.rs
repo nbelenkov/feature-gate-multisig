@@ -1,5 +1,5 @@
 use super::child::{self, ChildAction, ChildSummary};
-use super::upgrade::warn_about_multisig;
+use super::upgrade::{warn_about_multisig, VerifiedUpgrade};
 use eyre::Result;
 use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
@@ -538,16 +538,6 @@ fn approve_and_maybe_execute_parent(
         && has_execute_permission
         && confirm_action("Execute this parent proposal now?", true)
     {
-        // The create and approve transactions may have taken several slots.
-        // Re-read the live accounts after the final prompt, before signing.
-        if let Some(TransactionKind::Upgrade(target)) = child.kind {
-            if !matches!(child.operation, ProposalAction::Reject) {
-                let digest =
-                    sha256.ok_or_else(|| eyre::eyre!("Missing independent upgrade SHA-256"))?;
-                target.verify(rpc_client, get_vault_pda(&child.multisig, 0).0, digest)?;
-                output::Output::info("Reverified upgrade buffer before parent execution.");
-            }
-        }
         let fresh_blockhash = rpc_client.get_latest_blockhash()?;
         // Parent multisig always stores vault transactions, even when creating config on child
         let exec_msg = create_execute_transaction_message(
@@ -558,11 +548,24 @@ fn approve_and_maybe_execute_parent(
             rpc_client,
             fresh_blockhash,
         )?;
+        // The create and approve transactions may have taken several slots.
+        // Re-read the live accounts after the final prompt, before signing.
+        let mut deployment = None;
+        if let Some(TransactionKind::Upgrade(target)) = child.kind {
+            if !matches!(child.operation, ProposalAction::Reject) {
+                let digest =
+                    sha256.ok_or_else(|| eyre::eyre!("Missing independent upgrade SHA-256"))?;
+                let verified =
+                    target.verify(rpc_client, get_vault_pda(&child.multisig, 0).0, digest)?;
+                if matches!(child.operation, ProposalAction::Execute) {
+                    deployment = Some(verified);
+                }
+                output::Output::info("Reverified upgrade buffer before parent execution.");
+            }
+        }
         let exec_tx =
             VersionedTransaction::try_new(VersionedMessage::V0(exec_msg), &[fee_payer_signer])?;
-        let exec_sig = crate::provision::send_and_confirm_transaction(&exec_tx, rpc_client)
-            .map_err(|e| eyre::eyre!("Failed to execute parent proposal: {}", e))?;
-        output::Output::field("Parent proposal executed (sig)", &exec_sig);
+        send_vault_execution(rpc_client, &exec_tx, "Parent proposal", deployment)?;
 
         let success_message = match child.operation {
             ProposalAction::Approve => "Parent vault cast an approval vote on the child proposal.",
@@ -813,7 +816,7 @@ pub fn execute_proposal(
     proposal_index: u64,
     kind: TransactionKind,
 ) -> Result<()> {
-    execute_proposal_with_digest(
+    execute_proposal_with_upgrade(
         config,
         multisig_address,
         voting_key,
@@ -824,15 +827,18 @@ pub fn execute_proposal(
     )
 }
 
-pub(super) fn execute_proposal_with_digest(
+pub(super) fn execute_proposal_with_upgrade(
     config: &Config,
     multisig_address: Pubkey,
     voting_key: Pubkey,
     fee_payer_path: String,
     proposal_index: u64,
     kind: TransactionKind,
-    sha256: Option<&str>,
+    deployment: Option<VerifiedUpgrade<'_>>,
 ) -> Result<()> {
+    if matches!(kind, TransactionKind::Upgrade(_)) && deployment.is_none() {
+        return Err(eyre::eyre!("Upgrade execution requires a verified buffer"));
+    }
     if kind == TransactionKind::Rekey {
         return execute_common_config_change(
             config,
@@ -886,7 +892,7 @@ pub(super) fn execute_proposal_with_digest(
             voting_key,
             multisig_address,
             proposal_index,
-            (Some(kind), sha256),
+            (Some(kind), deployment.map(|v| v.expected)),
             &fee_payer_signer,
             &rpc_url,
             ChildAction::ExecuteVault(child_execution_account_metas),
@@ -899,6 +905,7 @@ pub(super) fn execute_proposal_with_digest(
         voting_key,
         fee_payer_signer.as_ref(),
         proposal_index,
+        deployment.map(|upgrade| (upgrade, ProposalAction::Execute)),
     )
 }
 
@@ -910,11 +917,19 @@ pub(super) fn execute_vault_as_member(
     voting_key: Pubkey,
     fee_payer_signer: &dyn Signer,
     proposal_index: u64,
+    upgrade: Option<(VerifiedUpgrade<'_>, ProposalAction)>,
 ) -> Result<()> {
     let ms = fetch_squads_multisig(rpc_client, &multisig_address, "multisig")?;
 
     verify_member_permission(&ms, &voting_key, PERMISSION_EXECUTE, "Executor")?;
     require_eoa_voting_key_matches_fee_payer(&voting_key, &fee_payer_signer.pubkey())?;
+
+    // For upgrades, finish prompting before reading the live buffer and signing.
+    let confirm_send = || confirm_action("Send this execute transaction now?", true);
+    if upgrade.is_some() && !confirm_send() {
+        output::Output::hint("Skipped sending. Rerun to send.");
+        return Ok(());
+    }
 
     // Fresh blockhash and build execute message for the proposal
     let blockhash = rpc_client.get_latest_blockhash()?;
@@ -927,19 +942,39 @@ pub(super) fn execute_vault_as_member(
         blockhash,
     )?;
 
+    if let Some((verified, _)) = &upgrade {
+        verified.reverify(rpc_client)?;
+    }
     let transaction =
         VersionedTransaction::try_new(VersionedMessage::V0(exec_msg), &[fee_payer_signer])?;
 
-    // Confirm before sending on-chain (EOA execute path)
-    if !confirm_action("Send this execute transaction now?", true) {
+    if upgrade.is_none() && !confirm_send() {
         output::Output::hint("Skipped sending. Rerun to send.");
         return Ok(());
     }
 
-    // Send and confirm
-    let signature = crate::provision::send_and_confirm_transaction(&transaction, rpc_client)
-        .map_err(|e| eyre::eyre!("Failed to execute proposal: {}", e))?;
-    output::Output::field("Proposal executed (sig)", &signature);
+    // Executing a parent proposal may only create the child proposal or cast a vote.
+    let deployment = match upgrade {
+        Some((verified, ProposalAction::Execute)) => Some(verified),
+        _ => None,
+    };
+    send_vault_execution(rpc_client, &transaction, "Proposal", deployment)
+}
+
+pub(super) fn send_vault_execution(
+    rpc: &solana_rpc_client::rpc_client::RpcClient,
+    transaction: &VersionedTransaction,
+    label: &str,
+    deployment: Option<VerifiedUpgrade<'_>>,
+) -> Result<()> {
+    let (signature, slot) = crate::provision::send_and_confirm_with_slot(transaction, rpc)
+        .map_err(|e| eyre::eyre!("{label} execution: {e:#}"))?;
+    output::Output::field(&format!("{label} executed (sig)"), &signature);
+    if let Some(upgrade) = deployment {
+        upgrade.verify_deployment(rpc, slot).map_err(|e| eyre::eyre!(
+            "Upgrade executed at slot {slot}, but deployment verification failed: {e:#}. Check transaction {signature} and the deployed program before taking further action."
+        ))?;
+    }
     Ok(())
 }
 

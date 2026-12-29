@@ -7,7 +7,7 @@ use super::upgrade::{Upgrade, UpgradeRequest};
 use crate::commands::transaction_generation::{
     approve_as_member, approve_proposal, approve_proposal_with_digest,
     build_config_actions_for_kind, confirm_action, create_vault_proposal,
-    create_vault_proposal_with_digest, execute_proposal, execute_proposal_with_digest,
+    create_vault_proposal_with_digest, execute_proposal, execute_proposal_with_upgrade,
     execute_vault_as_member, reject_proposal, rekey_multisig, TransactionKind,
 };
 use crate::output::Output;
@@ -174,7 +174,8 @@ pub(crate) fn run_proposal(
     }
     let ms = ensure_actionable(&rpc, &multisig, index, command, on_chain)?;
     disclose_pending_action(&multisig, index, command, on_chain, &rpc_url);
-    if let (Some(request), Some(TransactionKind::Upgrade(target))) = (&request, kind) {
+    let verified = if let (Some(request), Some(TransactionKind::Upgrade(target))) = (&request, kind)
+    {
         let authority = match on_chain {
             ProposalKind::ChildAction(child) => {
                 super::upgrade::warn_about_multisig(multisig, &ms);
@@ -188,9 +189,11 @@ pub(crate) fn run_proposal(
             authority,
             target,
             on_chain.is_rejection(command),
-        )?;
-    }
-    if matches!(on_chain, ProposalKind::ChildAction(_)) {
+        )?
+    } else {
+        None
+    };
+    if let ProposalKind::ChildAction(child) = on_chain {
         if request.is_none()
             && !confirm_action(
                 &format!("{command:?} parent proposal #{index} for this child action?"),
@@ -203,12 +206,17 @@ pub(crate) fn run_proposal(
         // against an unsupported child proposal or a rekey.
         if matches!(command, ProposalCommand::Approve | ProposalCommand::Execute) {
             let signer = crate::utils::load_signer(&fee_payer_path, "fee payer")?;
-            let act = if matches!(command, ProposalCommand::Approve) {
-                approve_as_member
-            } else {
-                execute_vault_as_member
-            };
-            return act(&rpc, multisig, voting_key, signer.as_ref(), index);
+            if matches!(command, ProposalCommand::Approve) {
+                return approve_as_member(&rpc, multisig, voting_key, signer.as_ref(), index);
+            }
+            return execute_vault_as_member(
+                &rpc,
+                multisig,
+                voting_key,
+                signer.as_ref(),
+                index,
+                verified.map(|upgrade| (upgrade, child.operation)),
+            );
         }
     } else if kind.is_none() && !confirm_action("Reject this unsupported proposal?", false) {
         return Err(eyre::eyre!(
@@ -220,31 +228,33 @@ pub(crate) fn run_proposal(
         (ProposalCommand::Reject, kind) => {
             reject_proposal(config, multisig, voting_key, fee_payer_path, index, kind)
         }
-        (ProposalCommand::Approve | ProposalCommand::Execute, Some(kind)) => {
-            let approving = matches!(command, ProposalCommand::Approve);
-            if matches!(kind, TransactionKind::Upgrade(_)) {
-                let act = if approving {
-                    approve_proposal_with_digest
-                } else {
-                    execute_proposal_with_digest
-                };
-                act(
-                    config,
-                    multisig,
-                    voting_key,
-                    fee_payer_path,
-                    index,
-                    kind,
-                    sha256,
-                )
-            } else {
-                let act = if approving {
-                    approve_proposal
-                } else {
-                    execute_proposal
-                };
-                act(config, multisig, voting_key, fee_payer_path, index, kind)
-            }
+        (ProposalCommand::Approve, Some(kind @ TransactionKind::Upgrade(_))) => {
+            approve_proposal_with_digest(
+                config,
+                multisig,
+                voting_key,
+                fee_payer_path,
+                index,
+                kind,
+                sha256,
+            )
+        }
+        (ProposalCommand::Execute, Some(kind @ TransactionKind::Upgrade(_))) => {
+            execute_proposal_with_upgrade(
+                config,
+                multisig,
+                voting_key,
+                fee_payer_path,
+                index,
+                kind,
+                verified,
+            )
+        }
+        (ProposalCommand::Approve, Some(kind)) => {
+            approve_proposal(config, multisig, voting_key, fee_payer_path, index, kind)
+        }
+        (ProposalCommand::Execute, Some(kind)) => {
+            execute_proposal(config, multisig, voting_key, fee_payer_path, index, kind)
         }
         _ => Err(unverifiable_proposal_error(index)),
     }
