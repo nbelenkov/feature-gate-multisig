@@ -49,7 +49,7 @@ use feature_gate_multisig_tool::verification::{
     is_autonomous, is_mainnet_cluster, is_rekeyed, verify_feature_gate, verify_squads_program,
     FeatureGateStatus,
 };
-use solana_message::VersionedMessage;
+use solana_message::{v1, VersionedMessage};
 use solana_transaction::versioned::VersionedTransaction;
 
 fn rpc_url() -> String {
@@ -65,6 +65,12 @@ fn init_test_env() {
         feature_gate_multisig_tool::utils::CONFIG_DIR_ENV,
         std::env::temp_dir().join("feature-gate-multisig-e2e-config"),
     );
+}
+
+fn test_config() -> v1::TransactionConfig {
+    v1::TransactionConfig::empty()
+        .with_compute_unit_limit(400_000)
+        .with_loaded_accounts_data_size_limit(64 * 1024 * 1024)
 }
 
 fn full_permissions() -> Permissions {
@@ -135,7 +141,7 @@ fn build_fixture() -> Fixture {
 
         let create_key = Keypair::new();
         let (multisig_pda, _signature) =
-            create_multisig(rpc_url(), &creator, &create_key, members, 1, None)
+            create_multisig(rpc_url(), &creator, &create_key, members, 1)
                 .expect("create parent multisig");
 
         let vault_pda = get_vault_pda(&multisig_pda, 0).0;
@@ -147,12 +153,15 @@ fn build_fixture() -> Fixture {
             1_000_000_000, // 1 SOL
         );
         let recent_blockhash = client.get_latest_blockhash().expect("get blockhash");
-        let fund_tx = solana_transaction::Transaction::new_signed_with_payer(
+        let message = v1::Message::try_compile_with_config(
+            &creator.pubkey(),
             &[fund_vault_ix],
-            Some(&creator.pubkey()),
-            &[&creator],
             recent_blockhash,
-        );
+            test_config(),
+        )
+        .unwrap();
+        let fund_tx =
+            VersionedTransaction::try_new(VersionedMessage::V1(message), &[&creator]).unwrap();
         client
             .send_and_confirm_transaction(&fund_tx)
             .expect("fund parent vault");
@@ -264,12 +273,9 @@ fn setup_eoa_multisig(
     let mut eoa_pubkeys = Vec::new();
     for i in 0..3 {
         let eoa = Keypair::new();
-        let sig = client
+        client
             .request_airdrop(&eoa.pubkey(), 10_000_000_000)
             .expect("request airdrop for eoa");
-        client
-            .confirm_transaction(&sig)
-            .expect("confirm airdrop for eoa");
 
         let keypair_path = temp_dir.join(format!("{}_{}.json", prefix, i));
         std::fs::write(
@@ -282,6 +288,10 @@ fn setup_eoa_multisig(
         eoa_keypaths.push(keypair_path.to_string_lossy().to_string());
     }
 
+    // A successful airdrop request can precede the confirmed account read.
+    for member in &eoa_pubkeys {
+        wait_for_account(client, member);
+    }
     let mut config = Config {
         networks: vec![rpc_url()],
         threshold,
@@ -1044,6 +1054,15 @@ fn rpc_e2e_7_eoa_activation_flow() {
         "feature gate account should have correct size"
     );
 
+    assert_eq!(
+        feature_gate_multisig_tool::provision::find_multisig_for_feature_account(
+            &client,
+            &child_vault
+        ),
+        Some(child_multisig),
+        "feature discovery must decode the v1 execution"
+    );
+
     // Verify threshold stayed at its original value.
     let child_ms_account = client
         .get_account(&child_multisig)
@@ -1511,7 +1530,7 @@ fn propose_raw_vault_transaction(
 ) -> u64 {
     let inner = build_squads_transaction_message(vault, instructions, &[])
         .expect("compile inner vault message");
-    propose_vault_message(client, multisig, keypair_path, inner)
+    stage_v0_proposal(client, multisig, keypair_path, inner)
 }
 
 fn resume_parent_approval(
@@ -1532,7 +1551,7 @@ fn resume_parent_approval(
         get_vault_pda(&parent, 0).0,
     )
     .unwrap();
-    let parent_index = propose_vault_message(client, &parent, path, vote);
+    let parent_index = stage_v0_proposal(client, &parent, path, vote);
     let act = |command, kind| {
         proposal_command(
             &fixture.config,
@@ -1565,7 +1584,9 @@ fn resume_parent_approval(
     );
 }
 
-fn propose_vault_message(
+// Stage pre-migration proposals, including nested feature and upgrade votes.
+// The CLI must recognize and finish them using v1 without changing their index.
+fn stage_v0_proposal(
     client: &RpcClient,
     multisig: &Pubkey,
     keypair_path: &str,
@@ -1583,13 +1604,18 @@ fn propose_vault_message(
         index,
         0,
         inner,
-        None,
-        None,
         blockhash,
     )
     .expect("build create-transaction-and-proposal message");
+    let old = solana_message::v0::Message {
+        header: message.header,
+        account_keys: message.account_keys,
+        recent_blockhash: blockhash,
+        instructions: message.instructions,
+        address_table_lookups: vec![],
+    };
     let transaction =
-        VersionedTransaction::try_new(VersionedMessage::V0(message), &[&*signer]).expect("sign");
+        VersionedTransaction::try_new(VersionedMessage::V0(old), &[&*signer]).expect("sign");
     send_and_confirm_transaction(&transaction, client).expect("create raw vault proposal");
     index
 }
@@ -2036,7 +2062,6 @@ fn rpc_e2e_15_multisig_body_from_another_address_is_rejected() {
             permissions: full_permissions(),
         }],
         1,
-        None,
     )
     .expect("create impostor multisig");
     assert_ne!(multisig, impostor);
@@ -2293,15 +2318,15 @@ fn propose_raw_config_transaction(
         .to_account_metas(),
     );
 
-    let message = solana_message::v0::Message::try_compile(
+    let message = v1::Message::try_compile_with_config(
         &signer.pubkey(),
         &[create, propose],
-        &[],
         client.get_latest_blockhash().expect("blockhash"),
+        test_config(),
     )
     .expect("compile config create");
     let transaction =
-        VersionedTransaction::try_new(VersionedMessage::V0(message), &[&*signer]).expect("sign");
+        VersionedTransaction::try_new(VersionedMessage::V1(message), &[&*signer]).expect("sign");
     send_and_confirm_transaction(&transaction, client).expect("create config proposal");
     index
 }
@@ -2540,15 +2565,15 @@ fn create_multisig_with_config_authority(
         .expect("serialize create args"),
     };
 
-    let message = solana_message::v0::Message::try_compile(
+    let message = v1::Message::try_compile_with_config(
         &creator.pubkey(),
         &[instruction],
-        &[],
         client.get_latest_blockhash().expect("blockhash"),
+        test_config(),
     )
     .expect("compile create");
     let transaction =
-        VersionedTransaction::try_new(VersionedMessage::V0(message), &[creator, &create_key])
+        VersionedTransaction::try_new(VersionedMessage::V1(message), &[creator, &create_key])
             .expect("sign create");
     send_and_confirm_transaction(&transaction, client).expect("create multisig with authority");
     multisig
@@ -2663,15 +2688,8 @@ fn rpc_e2e_22_parent_can_only_reject_an_unsupported_child_change() {
             permissions: full_permissions(),
         })
         .collect();
-    let (child, _) = create_multisig(
-        rpc_url(),
-        creator.as_ref(),
-        &Keypair::new(),
-        members,
-        2,
-        None,
-    )
-    .unwrap();
+    let (child, _) =
+        create_multisig(rpc_url(), creator.as_ref(), &Keypair::new(), members, 2).unwrap();
     let index = propose_raw_config_transaction(
         &client,
         &child,
@@ -2743,8 +2761,8 @@ fn stage_upgrade(client: &RpcClient, vault: Pubkey) -> (Pubkey, Pubkey, Vec<u8>)
     let program = Keypair::new().pubkey();
     let buffer = Keypair::new().pubkey();
     let data = Pubkey::find_program_address(&[program.as_ref()], &LOADER).0;
-    let memo = Pubkey::from_str_const("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
-    let elf = client.get_account(&memo).unwrap().data;
+    let ata = Pubkey::from_str_const("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+    let elf = client.get_account(&ata).unwrap().data;
     assert!(elf.starts_with(b"\x7fELF"));
     let mut deployed = [
         3u32.to_le_bytes().as_slice(),
@@ -2755,7 +2773,7 @@ fn stage_upgrade(client: &RpcClient, vault: Pubkey) -> (Pubkey, Pubkey, Vec<u8>)
     .concat();
     let old = Pubkey::from_str_const("Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo");
     deployed.extend(client.get_account(&old).unwrap().data);
-    deployed.resize(45 + elf.len(), 0);
+    deployed.resize(45 + elf.len() + 1024, 0);
     set_loader_account(client, data, &deployed, false);
     set_loader_account(
         client,
@@ -2822,9 +2840,8 @@ fn run_upgrade(cmd: &mut std::process::Command, error: Option<&str>) -> String {
     text
 }
 
-// Output of solana-verify get-executable-hash on the MemoSq4g ELF used
-// by stage_upgrade. Its 15 trailing zero bytes make the raw checksum different.
-const MEMO_PROGRAM_HASH: &str = "68d9bbae7023f8f51d32d0f6ff8a7003921c97c99e77921ccd0f51adcf6295db";
+// solana-verify get-executable-hash on Surfpool 1.6.0's associated token program ELF.
+const ATA_PROGRAM_HASH: &str = "e93ab1ff110697630b0814bd49980a3b85f8890fa5a574c439eace3120522b5c";
 
 #[test]
 #[ignore = "requires a running surfpool validator; run via make test-surfpool"]
@@ -2843,7 +2860,6 @@ fn rpc_e2e_23_upgrade_via_parent() {
             permissions: full_permissions(),
         }],
         1,
-        None,
     )
     .unwrap();
     let vault = get_vault_pda(&child, 0).0;
@@ -2876,14 +2892,29 @@ fn rpc_e2e_23_upgrade_via_parent() {
                 .value
                 .is_none());
         }
-        let mut cmd = upgrade_command(op, child, parent, &paths[0], program);
-        if let Some(i) = index {
-            cmd.args(["--index", &i.to_string()]);
+        let mut cmd = if op == "approve" {
+            let vote =
+                feature_gate_multisig_tool::utils::create_child_vote_approve_transaction_message(
+                    child,
+                    index.unwrap(),
+                    parent_vault,
+                )
+                .unwrap();
+            assert_eq!(stage_v0_proposal(&client, &parent, &paths[0], vote), outer);
+            let mut cmd = upgrade_command("approve", parent, members[0], &paths[0], program);
+            cmd.args(["--index", &outer.to_string()]);
+            cmd
         } else {
-            cmd.args(["--buffer", &buffer.to_string()]);
-        }
+            let mut cmd = upgrade_command(op, child, parent, &paths[0], program);
+            if let Some(i) = index {
+                cmd.args(["--index", &i.to_string()]);
+            } else {
+                cmd.args(["--buffer", &buffer.to_string()]);
+            }
+            cmd
+        };
         if op != "reject" {
-            cmd.args(["--sha256", MEMO_PROGRAM_HASH]);
+            cmd.args(["--sha256", ATA_PROGRAM_HASH]);
         }
         let output = run_upgrade(&mut cmd, None);
         assert!(!output.contains("Verified deployed SHA-256"));
@@ -2906,7 +2937,7 @@ fn rpc_e2e_23_upgrade_via_parent() {
                 run_upgrade(&mut resume(), None)
             } else {
                 run_upgrade(resume().args(["--sha256", &bad]), Some("SHA-256 mismatch"));
-                run_upgrade(resume().args(["--sha256", MEMO_PROGRAM_HASH]), None)
+                run_upgrade(resume().args(["--sha256", ATA_PROGRAM_HASH]), None)
             };
             assert_eq!(
                 output.contains("Reverified upgrade buffer"),
@@ -2933,7 +2964,8 @@ fn rpc_e2e_23_upgrade_via_parent() {
         ProposalStatus::Executed { .. }
     ));
     let deployed = client.get_account(&data).unwrap();
-    assert_eq!(&deployed.data[45..], elf);
+    assert_eq!(&deployed.data[45..45 + elf.len()], elf);
+    assert!(deployed.data[45 + elf.len()..].iter().all(|&b| b == 0));
     assert_eq!(&deployed.data[13..45], vault.as_ref());
     assert_eq!(client.get_balance(&buffer).unwrap(), 0);
     assert_eq!(deployed.lamports, rent);
@@ -2957,17 +2989,17 @@ fn rpc_e2e_24_direct_upgrade() {
     run_upgrade(&mut propose(), Some("--sha256"));
     run_upgrade(propose().args(["--sha256", &bad]), Some("SHA-256 mismatch"));
     run_upgrade(
-        propose().args(["--sha256", MEMO_PROGRAM_HASH, "--yes"]),
+        propose().args(["--sha256", ATA_PROGRAM_HASH, "--yes"]),
         Some("explicit confirmation"),
     );
-    run_upgrade(propose().args(["--sha256", MEMO_PROGRAM_HASH]), None);
+    run_upgrade(propose().args(["--sha256", ATA_PROGRAM_HASH]), None);
     let act = |op, signer: usize, id| {
         let mut cmd = upgrade_command(op, ms, members[signer], &paths[signer], id);
         cmd.args(["--index", "2"]);
         cmd
     };
     run_upgrade(
-        act("approve", 0, Pubkey::new_unique()).args(["--sha256", MEMO_PROGRAM_HASH]),
+        act("approve", 0, Pubkey::new_unique()).args(["--sha256", ATA_PROGRAM_HASH]),
         Some("Program ID mismatch"),
     );
     for (op, signer) in [("approve", 0), ("approve", 1), ("execute", 1)] {
@@ -2988,7 +3020,7 @@ fn rpc_e2e_24_direct_upgrade() {
                 changed[offset] ^= 1;
                 set_loader_account(&client, buffer, &changed, false);
                 run_upgrade(
-                    act(op, signer, program).args(["--sha256", MEMO_PROGRAM_HASH]),
+                    act(op, signer, program).args(["--sha256", ATA_PROGRAM_HASH]),
                     Some(reason),
                 );
                 assert!(matches!(
@@ -2999,7 +3031,7 @@ fn rpc_e2e_24_direct_upgrade() {
             set_loader_account(&client, buffer, &original, false);
         }
         let output = run_upgrade(
-            act(op, signer, program).args(["--sha256", MEMO_PROGRAM_HASH]),
+            act(op, signer, program).args(["--sha256", ATA_PROGRAM_HASH]),
             None,
         );
         assert_eq!(
@@ -3020,7 +3052,7 @@ fn rpc_e2e_24_direct_upgrade() {
     assert_eq!(client.get_balance(&buffer).unwrap(), 0);
     let balance = client.get_balance(&vault).unwrap();
     run_upgrade(
-        act("execute", 1, program).args(["--sha256", MEMO_PROGRAM_HASH]),
+        act("execute", 1, program).args(["--sha256", ATA_PROGRAM_HASH]),
         Some("Proposal #2 is Executed and cannot be executed"),
     );
     assert_eq!(client.get_balance(&vault).unwrap(), balance);
@@ -3054,7 +3086,6 @@ fn rpc_e2e_25_immediate_parent_upgrade() {
             permissions: full_permissions(),
         }],
         1,
-        None,
     )
     .unwrap();
     let (program, buffer, _) = stage_upgrade(&client, get_vault_pda(&child, 0).0);
@@ -3065,7 +3096,7 @@ fn rpc_e2e_25_immediate_parent_upgrade() {
         } else {
             cmd.args(["--index", "1"]);
         }
-        let output = run_upgrade(cmd.args(["--sha256", MEMO_PROGRAM_HASH]), None);
+        let output = run_upgrade(cmd.args(["--sha256", ATA_PROGRAM_HASH]), None);
         assert!(
             output.contains(&format!("config authority {authority}")),
             "{output}"
@@ -3104,7 +3135,6 @@ fn rpc_e2e_26_upgrade_requires_both_parent_vaults() {
             })
             .collect(),
         2,
-        None,
     )
     .unwrap();
     let (program, buffer, _) = stage_upgrade(&client, get_vault_pda(&child, 0).0);
@@ -3118,7 +3148,7 @@ fn rpc_e2e_26_upgrade_requires_both_parent_vaults() {
         } else {
             start.args(["--index", "1"]);
         }
-        run_upgrade(start.args(["--sha256", MEMO_PROGRAM_HASH]), None);
+        run_upgrade(start.args(["--sha256", ATA_PROGRAM_HASH]), None);
         assert_eq!(
             proposal_at(&client, &parent, outer).approved,
             vec![members[0]]
@@ -3127,7 +3157,7 @@ fn rpc_e2e_26_upgrade_requires_both_parent_vaults() {
         for (action, signer) in [("approve", 1), ("execute", executor)] {
             let mut resume =
                 upgrade_command(action, parent, members[signer], &paths[signer], program);
-            resume.args(["--index", &outer.to_string(), "--sha256", MEMO_PROGRAM_HASH]);
+            resume.args(["--index", &outer.to_string(), "--sha256", ATA_PROGRAM_HASH]);
             run_upgrade(&mut resume, None);
         }
         proposal_at(&client, &child, 1)
@@ -3139,7 +3169,7 @@ fn rpc_e2e_26_upgrade_requires_both_parent_vaults() {
     assert_eq!(first.approved, vec![vault_a]);
     let mut early = upgrade_command("execute", child, a, &paths_a[0], program);
     run_upgrade(
-        early.args(["--index", "1", "--sha256", MEMO_PROGRAM_HASH]),
+        early.args(["--index", "1", "--sha256", ATA_PROGRAM_HASH]),
         Some("Proposal #1 is Active and cannot be executed"),
     );
 
@@ -3150,4 +3180,51 @@ fn rpc_e2e_26_upgrade_requires_both_parent_vaults() {
     let executed = via_parent("execute", b, &members_b, &paths_b, 3);
     assert!(matches!(executed.status, ProposalStatus::Executed { .. }));
     assert_eq!(client.get_balance(&buffer).unwrap(), 0);
+}
+
+#[test]
+#[ignore = "requires a running surfpool validator; run via make test-surfpool"]
+fn rpc_e2e_27_create_multisig_above_v0_size_limit() {
+    use solana_rpc_client_api::config::RpcTransactionConfig;
+    use solana_transaction_status_client_types::UiTransactionEncoding;
+
+    init_test_env();
+    let client = RpcClient::new_with_commitment(rpc_url(), CommitmentConfig::confirmed());
+    wait_for_account(&client, &SQUADS_MULTISIG_PROGRAM_ID);
+    let payer = Keypair::new();
+    client
+        .request_airdrop(&payer.pubkey(), 1_000_000_000)
+        .unwrap();
+    wait_for_account(&client, &payer.pubkey());
+
+    // A 26-member Squads creation exceeds the v0 limit without padding.
+    let mut members: Vec<_> = (0..26)
+        .map(|_| Member {
+            key: Keypair::new().pubkey(),
+            permissions: full_permissions(),
+        })
+        .collect();
+    members.sort_by_key(|member| member.key);
+    let (multisig, signature) =
+        create_multisig(rpc_url(), &payer, &Keypair::new(), members.clone(), 2).unwrap();
+    let confirmed = client
+        .get_transaction_with_config(
+            &signature.parse().unwrap(),
+            RpcTransactionConfig {
+                encoding: Some(UiTransactionEncoding::Base64),
+                commitment: Some(client.commitment()),
+                max_supported_transaction_version: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let tx = confirmed.transaction.transaction.decode().unwrap();
+    assert!(matches!(tx.message, VersionedMessage::V1(_)));
+    let bytes = tx.message.serialize().len() + tx.signatures.len() * v1::SIGNATURE_SIZE;
+    assert!(
+        bytes > 1_232 && bytes <= v1::MAX_TRANSACTION_SIZE,
+        "{bytes} bytes"
+    );
+    let state = fetch_squads_multisig(&client, &multisig, "multisig").unwrap();
+    assert_eq!(state.members, members);
 }

@@ -4,7 +4,7 @@ SHELL := /bin/bash
 .PHONY: surfpool-start
 surfpool-start:
 	@echo "Starting surfpool with Squads program cloned from mainnet..."
-	@echo "Ensure surfpool is installed: curl -sL https://run.surfpool.run/ | bash"
+	@echo "Use the Surfpool release pinned by SURFPOOL_VERSION in .github/workflows/ci.yml."
 	surfpool start --no-tui
 
 .PHONY: test-surfpool
