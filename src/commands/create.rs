@@ -5,13 +5,12 @@ use crate::provision::{
     create_transaction_and_proposal_message,
 };
 use crate::squads::{get_proposal_pda, get_vault_pda, Member, Permissions};
+use crate::transaction;
 use crate::utils::*;
 use colored::*;
 use eyre::Result;
 use solana_keypair::Keypair;
-use solana_message::VersionedMessage;
 use solana_signer::Signer;
-use solana_transaction::versioned::VersionedTransaction;
 
 pub fn create_command(
     config: &mut Config,
@@ -139,7 +138,6 @@ fn deploy_to_single_network(
         create_key,
         members.to_vec(),
         threshold,
-        Some(crate::constants::DEFAULT_PRIORITY_FEE), // Priority fee
     )
     .map_err(|e| eyre::eyre!("Failed to create multisig: {}", e))?;
 
@@ -157,14 +155,9 @@ fn deploy_to_single_network(
         1,
         0,
         activation_message,
-        Some(crate::constants::DEFAULT_PRIORITY_FEE as u32),
-        Some(crate::constants::DEFAULT_COMPUTE_UNITS),
         blockhash,
     )?;
-    let transaction = VersionedTransaction::try_new(
-        VersionedMessage::V0(message),
-        &[fee_payer_signer, setup_keypair],
-    )?;
+    let transaction = transaction::sign(message, &[fee_payer_signer, setup_keypair])?;
     crate::provision::send_and_confirm_transaction(&transaction, &rpc_client)
         .map_err(|e| eyre::eyre!("Failed to create activation proposal: {}", e))?;
 

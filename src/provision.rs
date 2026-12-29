@@ -12,6 +12,7 @@ use crate::squads::{
     PROGRAM_CONFIG_ACCOUNT_DISCRIMINATOR, PROPOSAL_ACCOUNT_DISCRIMINATOR,
     SQUADS_MULTISIG_PROGRAM_ID, VAULT_TRANSACTION_ACCOUNT_DISCRIMINATOR,
 };
+use crate::transaction;
 
 use crate::utils::{decode_permissions, get_network_display};
 use colored::Colorize;
@@ -19,12 +20,10 @@ use eyre::eyre;
 use indicatif::ProgressBar;
 use inquire::Confirm;
 use solana_commitment_config::CommitmentConfig;
-use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_hash::Hash;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_keypair::Keypair;
-use solana_message::v0::Message;
-use solana_message::{AddressLookupTableAccount, VersionedMessage};
+use solana_message::{v0, v1::Message, AddressLookupTableAccount};
 use solana_pubkey::Pubkey;
 use solana_rpc_client::rpc_client::RpcClient;
 use solana_rpc_client_api::client_error::{Error as ClientError, ErrorKind as ClientErrorKind};
@@ -188,7 +187,7 @@ pub fn find_multisig_for_feature_account(
                     solana_transaction_status_client_types::UiTransactionEncoding::Base64,
                 ),
                 commitment: Some(rpc_client.commitment()),
-                max_supported_transaction_version: Some(0),
+                max_supported_transaction_version: Some(1),
                 min_context_slot: None,
             },
         ) else {
@@ -238,7 +237,7 @@ pub fn build_squads_transaction_message(
     instructions: &[Instruction],
     address_lookup_table_accounts: &[AddressLookupTableAccount],
 ) -> eyre::Result<TransactionMessage> {
-    let compiled = Message::try_compile(
+    let compiled = v0::Message::try_compile(
         payer,
         instructions,
         address_lookup_table_accounts,
@@ -523,7 +522,6 @@ pub fn create_multisig(
     create_key: &Keypair,
     members: Vec<Member>,
     threshold: u16,
-    priority_fee_lamports: Option<u64>,
 ) -> eyre::Result<(Pubkey, String)> {
     let multisig_address = crate::squads::get_multisig_pda(&create_key.pubkey()).0;
     let vault_address = get_vault_pda(&multisig_address, 0).0;
@@ -634,47 +632,38 @@ pub fn create_multisig(
     )?
     .treasury;
 
-    let message = Message::try_compile(
+    let message = transaction::compile(
         &transaction_creator,
-        &[
-            ComputeBudgetInstruction::set_compute_unit_limit(CREATE_MULTISIG_COMPUTE_UNITS),
-            ComputeBudgetInstruction::set_compute_unit_price(
-                priority_fee_lamports.unwrap_or(DEFAULT_PRIORITY_FEE),
-            ),
-            Instruction {
-                accounts: MultisigCreateV2Accounts {
-                    create_key: create_key.pubkey(),
-                    creator: transaction_creator,
-                    multisig: multisig_key.0,
-                    system_program: solana_system_interface::program::ID,
-                    program_config: program_config_pda.0,
-                    treasury,
-                }
-                .to_account_metas(),
-                data: MultisigCreateV2Data {
-                    args: MultisigCreateArgsV2 {
-                        config_authority: None,
-                        members,
-                        threshold,
-                        time_lock: 0,
-                        memo: None,
-                        rent_collector: None,
-                    },
-                }
-                .data()?,
-                program_id: SQUADS_MULTISIG_PROGRAM_ID,
-            },
-        ],
-        &[],
+        &[Instruction {
+            accounts: MultisigCreateV2Accounts {
+                create_key: create_key.pubkey(),
+                creator: transaction_creator,
+                multisig: multisig_key.0,
+                system_program: solana_system_interface::program::ID,
+                program_config: program_config_pda.0,
+                treasury,
+            }
+            .to_account_metas(),
+            data: MultisigCreateV2Data {
+                args: MultisigCreateArgsV2 {
+                    config_authority: None,
+                    members,
+                    threshold,
+                    time_lock: 0,
+                    memo: None,
+                    rent_collector: None,
+                },
+            }
+            .data()?,
+            program_id: SQUADS_MULTISIG_PROGRAM_ID,
+        }],
         blockhash,
+        transaction::CREATE_MULTISIG,
     )
     .map_err(|e| eyre::eyre!("Failed to compile message: {}", e))?;
 
-    let transaction = VersionedTransaction::try_new(
-        VersionedMessage::V0(message),
-        &[fee_payer_keypair, create_key as &dyn Signer],
-    )
-    .map_err(|e| eyre::eyre!("Failed to create transaction: {}", e))?;
+    let transaction = transaction::sign(message, &[fee_payer_keypair, create_key as &dyn Signer])
+        .map_err(|e| eyre::eyre!("Failed to create transaction: {}", e))?;
 
     let signature = send_and_confirm_transaction(&transaction, &rpc_client)?;
 
@@ -689,9 +678,7 @@ pub fn create_multisig(
     Ok((multisig_key.0, signature))
 }
 
-// Builds a vault-transaction-plus-proposal message; the wide signature mirrors the
-// distinct on-chain inputs (keys, indices, compute budget, blockhash) with no natural grouping.
-#[allow(clippy::too_many_arguments)]
+/// Build a vault transaction and its proposal in a single v1 message.
 pub fn create_transaction_and_proposal_message(
     fee_payer_pubkey: &Pubkey,
     contributor_pubkey: &Pubkey,
@@ -699,44 +686,35 @@ pub fn create_transaction_and_proposal_message(
     transaction_index: u64,
     vault_index: u8,
     transaction_message: TransactionMessage,
-    priority_fee: Option<u32>,
-    compute_unit_limit: Option<u32>,
     recent_blockhash: Hash,
 ) -> eyre::Result<(Message, Pubkey, Pubkey)> {
     let (transaction_pda, _transaction_bump) =
         get_transaction_pda(multisig_address, transaction_index);
     let (proposal_pda, _proposal_bump) = get_proposal_pda(multisig_address, transaction_index);
 
-    let mut instructions = Vec::new();
-
-    if let Some(microlamports) = priority_fee {
-        instructions.push(ComputeBudgetInstruction::set_compute_unit_price(
-            microlamports as u64,
-        ));
-    }
-
-    // Add compute unit limit if specified
-    if let Some(units) = compute_unit_limit {
-        instructions.push(ComputeBudgetInstruction::set_compute_unit_limit(units));
-    }
-
-    instructions.push(create_vault_transaction_create_instruction(
-        multisig_address,
-        &transaction_pda,
-        contributor_pubkey,
+    let instructions = [
+        create_vault_transaction_create_instruction(
+            multisig_address,
+            &transaction_pda,
+            contributor_pubkey,
+            fee_payer_pubkey,
+            vault_index,
+            transaction_message,
+        )?,
+        create_proposal_create_instruction(
+            multisig_address,
+            &proposal_pda,
+            contributor_pubkey,
+            fee_payer_pubkey,
+            transaction_index,
+        )?,
+    ];
+    let message = transaction::compile(
         fee_payer_pubkey,
-        vault_index,
-        transaction_message,
-    )?);
-    instructions.push(create_proposal_create_instruction(
-        multisig_address,
-        &proposal_pda,
-        contributor_pubkey,
-        fee_payer_pubkey,
-        transaction_index,
-    )?);
-
-    let message = Message::try_compile(fee_payer_pubkey, &instructions, &[], recent_blockhash)?;
+        &instructions,
+        recent_blockhash,
+        transaction::CREATE_PROPOSAL,
+    )?;
 
     Ok((message, transaction_pda, proposal_pda))
 }
@@ -832,10 +810,12 @@ pub fn create_vote_proposal_message(
         account_keys.to_account_metas(),
     );
 
-    let message =
-        Message::try_compile(fee_payer_pubkey, &[vote_instruction], &[], recent_blockhash)?;
-
-    Ok(message)
+    transaction::compile(
+        fee_payer_pubkey,
+        &[vote_instruction],
+        recent_blockhash,
+        transaction::VOTE_OR_EXECUTE,
+    )
 }
 
 /// Fetch proposal approvals count, parent threshold, and proposal status for a given proposal index.
@@ -1120,14 +1100,12 @@ pub fn create_execute_transaction_message(
         account_metas,
     );
 
-    let message = Message::try_compile(
+    transaction::compile(
         fee_payer_pubkey,
         &[execute_instruction],
-        &[],
         recent_blockhash,
-    )?;
-
-    Ok(message)
+        transaction::VOTE_OR_EXECUTE,
+    )
 }
 
 /// Create an execute message for a Squads config transaction at `transaction_index`.
@@ -1172,14 +1150,12 @@ pub fn create_execute_config_transaction_message(
         account_metas,
     );
 
-    let message = Message::try_compile(
+    transaction::compile(
         fee_payer_pubkey,
         &[execute_instruction],
-        &[],
         recent_blockhash,
-    )?;
-
-    Ok(message)
+        transaction::VOTE_OR_EXECUTE,
+    )
 }
 
 #[cfg(test)]
@@ -1245,10 +1221,14 @@ mod tests {
     fn signed_transfer() -> VersionedTransaction {
         let payer = Keypair::new();
         let instruction = transfer(&payer.pubkey(), &Pubkey::new_unique(), 1);
-        let message =
-            Message::try_compile(&payer.pubkey(), &[instruction], &[], Hash::default()).unwrap();
-        VersionedTransaction::try_new(VersionedMessage::V0(message), &[&payer as &dyn Signer])
-            .unwrap()
+        let message = transaction::compile(
+            &payer.pubkey(),
+            &[instruction],
+            Hash::default(),
+            transaction::TRANSFER,
+        )
+        .unwrap();
+        transaction::sign(message, &[&payer as &dyn Signer]).unwrap()
     }
 
     fn result(value: Value) -> Value {
@@ -1700,7 +1680,6 @@ mod tests {
         let transaction_message = create_test_transaction_message();
         let transaction_index = 1u64;
         let vault_index = 0u8;
-        let priority_fee = Some(5000u32);
 
         // Test message creation
         let result = create_transaction_and_proposal_message(
@@ -1710,8 +1689,6 @@ mod tests {
             transaction_index,
             vault_index,
             transaction_message,
-            priority_fee,
-            Some(200000u32), // compute_unit_limit
             recent_blockhash,
         );
 
@@ -1724,46 +1701,23 @@ mod tests {
         assert_eq!(transaction_pda, expected_transaction_pda);
         assert_eq!(proposal_pda, expected_proposal_pda);
 
-        // Verify message has the right number of instructions
-        // Should have 4: priority fee + compute unit limit + create transaction + create proposal
-        assert_eq!(message.instructions.len(), 4);
+        // The budget is in the v1 header. Only the two Squads instructions remain.
+        assert_eq!(message.instructions.len(), 2);
+        assert_eq!(message.config.priority_fee, Some(1_500));
+        assert_eq!(message.config.compute_unit_limit, Some(300_000));
+        assert_eq!(message.lifetime_specifier, recent_blockhash);
+        for ix in &message.instructions {
+            assert_eq!(
+                message.account_keys[ix.program_id_index as usize],
+                SQUADS_MULTISIG_PROGRAM_ID
+            );
+        }
 
         // Verify the fee payer is set correctly
         assert_eq!(message.account_keys[0], fee_payer_pubkey);
 
         // Verify PDAs are not the same
         assert_ne!(transaction_pda, proposal_pda);
-    }
-
-    #[test]
-    fn test_create_transaction_and_proposal_message_no_priority_fee() {
-        let multisig_address = Pubkey::new_unique();
-        let fee_payer_pubkey = Pubkey::new_unique();
-        let contributor_pubkey = Pubkey::new_unique();
-        let recent_blockhash = Hash::default(); // Use default hash for testing
-
-        let transaction_message = create_test_transaction_message();
-        let transaction_index = 1u64;
-        let vault_index = 0u8;
-
-        // Test message creation without priority fee
-        let result = create_transaction_and_proposal_message(
-            &fee_payer_pubkey,
-            &contributor_pubkey,
-            &multisig_address,
-            transaction_index,
-            vault_index,
-            transaction_message,
-            None, // No priority fee
-            None, // No compute unit limit
-            recent_blockhash,
-        );
-
-        assert!(result.is_ok());
-        let (message, _transaction_pda, _proposal_pda) = result.unwrap();
-
-        // Should have 2 instructions: create transaction + create proposal (no priority fee)
-        assert_eq!(message.instructions.len(), 2);
     }
 
     #[test]

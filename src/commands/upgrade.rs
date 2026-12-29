@@ -347,14 +347,18 @@ mod tests {
     fn failed_verification_reports_confirmed_execution_and_cause() {
         use super::super::transaction_generation::send_vault_execution;
         use solana_keypair::Keypair;
-        use solana_message::{v0::Message, VersionedMessage};
         use solana_rpc_client_api::request::RpcRequest;
         use solana_signer::Signer;
-        use solana_transaction::versioned::VersionedTransaction;
 
         let payer = Keypair::new();
-        let msg = Message::try_compile(&payer.pubkey(), &[], &[], Default::default()).unwrap();
-        let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), &[&payer]).unwrap();
+        let msg = crate::transaction::compile(
+            &payer.pubkey(),
+            &[],
+            Default::default(),
+            crate::transaction::VOTE_OR_EXECUTE,
+        )
+        .unwrap();
+        let tx = crate::transaction::sign(msg, &[&payer]).unwrap();
         let unreadable = RpcClient::new_mock_with_mocks_map(
             "succeeds",
             (0..crate::constants::MAX_ACCOUNT_RETRIES)

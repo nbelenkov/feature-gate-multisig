@@ -2,7 +2,6 @@
 
 // Compute budget constants
 pub const DEFAULT_COMPUTE_UNITS: u32 = 300_000;
-pub const DEFAULT_PRIORITY_FEE: u64 = 5000;
 pub const CREATE_MULTISIG_COMPUTE_UNITS: u32 = 50_000;
 
 // Transaction retry constants (optimized for ~10 second max retry window)

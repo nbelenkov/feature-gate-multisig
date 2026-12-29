@@ -16,5 +16,6 @@ pub mod feature_gate_program;
 pub mod output;
 pub mod provision;
 pub mod squads;
+mod transaction;
 pub mod utils;
 pub mod verification;

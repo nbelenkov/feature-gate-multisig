@@ -1,16 +1,14 @@
 use crate::constants::*;
 use crate::provision::{build_squads_transaction_message, create_rpc_client};
 use crate::squads::{Member, Permissions, TransactionMessage};
+use crate::transaction;
 use colored::*;
 use eyre::Result;
 use indicatif::ProgressBar;
 use inquire::{Confirm, Select, Text};
 use serde::{Deserialize, Serialize};
-use solana_message::v0::Message;
-use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
 use solana_signer::Signer;
-use solana_transaction::versioned::VersionedTransaction;
 use std::fs;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -728,17 +726,16 @@ pub fn create_and_send_funding_transaction(
         .get_latest_blockhash()
         .map_err(|e| eyre::eyre!("Failed to get recent blockhash: {}", e))?;
 
-    let message = Message::try_compile(
+    let message = transaction::compile(
         &fee_payer_signer.pubkey(),
         &[transfer_ix],
-        &[],
         recent_blockhash,
+        transaction::TRANSFER,
     )
     .map_err(|e| eyre::eyre!("Failed to compile funding transaction message: {}", e))?;
 
-    let transaction =
-        VersionedTransaction::try_new(VersionedMessage::V0(message), &[fee_payer_signer])
-            .map_err(|e| eyre::eyre!("Failed to create funding transaction: {}", e))?;
+    let transaction = transaction::sign(message, &[fee_payer_signer])
+        .map_err(|e| eyre::eyre!("Failed to create funding transaction: {}", e))?;
 
     // Send and confirm transaction
     let progress = ProgressBar::new_spinner().with_message("Sending funding transaction...");

@@ -1,7 +1,7 @@
 use super::child::{self, ChildAction, ChildSummary};
 use super::upgrade::{warn_about_multisig, VerifiedUpgrade};
+use crate::transaction;
 use eyre::Result;
-use solana_message::VersionedMessage;
 use solana_pubkey::Pubkey;
 use solana_signer::Signer;
 use solana_transaction::versioned::VersionedTransaction;
@@ -518,8 +518,7 @@ fn approve_and_maybe_execute_parent(
         approve_blockhash,
         PROPOSAL_APPROVE_DISCRIMINATOR,
     )?;
-    let approve_tx =
-        VersionedTransaction::try_new(VersionedMessage::V0(approve_msg), &[fee_payer_signer])?;
+    let approve_tx = transaction::sign(approve_msg, &[fee_payer_signer])?;
     let approve_sig = crate::provision::send_and_confirm_transaction(&approve_tx, rpc_client)
         .map_err(|e| eyre::eyre!("Failed to approve parent proposal: {}", e))?;
     output::Output::field("Parent proposal approved (sig)", &approve_sig);
@@ -563,8 +562,7 @@ fn approve_and_maybe_execute_parent(
                 output::Output::info("Reverified upgrade buffer before parent execution.");
             }
         }
-        let exec_tx =
-            VersionedTransaction::try_new(VersionedMessage::V0(exec_msg), &[fee_payer_signer])?;
+        let exec_tx = transaction::sign(exec_msg, &[fee_payer_signer])?;
         send_vault_execution(rpc_client, &exec_tx, "Parent proposal", deployment)?;
 
         let success_message = match child.operation {
@@ -709,15 +707,12 @@ fn handle_parent_multisig_flow(
         parent_next_index,
         0,
         tx_message,
-        Some(crate::constants::DEFAULT_PRIORITY_FEE as u32),
-        Some(crate::constants::DEFAULT_COMPUTE_UNITS),
         blockhash,
     )?;
     output::Output::address("Parent transaction PDA", &tx_pda.to_string());
     output::Output::address("Parent proposal PDA", &prop_pda.to_string());
 
-    let transaction =
-        VersionedTransaction::try_new(VersionedMessage::V0(msg), &[fee_payer_signer])?;
+    let transaction = transaction::sign(msg, &[fee_payer_signer])?;
     let signature = crate::provision::send_and_confirm_transaction(&transaction, &rpc_client)
         .map_err(|e| eyre::eyre!("Failed to send parent transaction: {}", e))?;
 
@@ -792,10 +787,7 @@ pub fn reject_proposal(
         )
     })?;
 
-    let transaction = VersionedTransaction::try_new(
-        VersionedMessage::V0(transaction_message),
-        &[fee_payer_signer.as_ref()],
-    )?;
+    let transaction = transaction::sign(transaction_message, &[fee_payer_signer.as_ref()])?;
 
     if !confirm_action("Send this reject transaction now?", true) {
         output::Output::hint("Skipped sending. Rerun to send.");
@@ -945,8 +937,7 @@ pub(super) fn execute_vault_as_member(
     if let Some((verified, _)) = &upgrade {
         verified.reverify(rpc_client)?;
     }
-    let transaction =
-        VersionedTransaction::try_new(VersionedMessage::V0(exec_msg), &[fee_payer_signer])?;
+    let transaction = transaction::sign(exec_msg, &[fee_payer_signer])?;
 
     if upgrade.is_none() && !confirm_send() {
         output::Output::hint("Skipped sending. Rerun to send.");
@@ -1054,12 +1045,9 @@ pub(super) fn create_vault_proposal_with_digest(
         next_tx_index,
         0,
         vault_message,
-        Some(crate::constants::DEFAULT_PRIORITY_FEE as u32),
-        Some(crate::constants::DEFAULT_COMPUTE_UNITS),
         blockhash,
     )?;
-    let transaction =
-        VersionedTransaction::try_new(VersionedMessage::V0(message), &[fee_payer_signer.as_ref()])?;
+    let transaction = transaction::sign(message, &[fee_payer_signer.as_ref()])?;
 
     // Every other send path confirms first; this one submitted straight away.
     if !confirm_action("Send this create transaction now?", true) {
@@ -1205,19 +1193,15 @@ pub fn rekey_multisig(
 
     require_eoa_voting_key_matches_fee_payer(&voting_key, &fee_payer_signer.pubkey())?;
 
-    // Build a v0 message for config rekey creation (tx + proposal)
-    let v0_message = solana_message::v0::Message::try_compile(
+    let message = transaction::compile(
         &fee_payer_signer.pubkey(),
         &[create_tx_instruction, create_proposal_instruction],
-        &[],
         blockhash,
+        transaction::CREATE_REKEY,
     )?;
 
     // In EOA mode, fee_payer IS the voting_key/creator - one signer covers both
-    let transaction = VersionedTransaction::try_new(
-        VersionedMessage::V0(v0_message),
-        &[fee_payer_signer.as_ref()],
-    )?;
+    let transaction = transaction::sign(message, &[fee_payer_signer.as_ref()])?;
 
     // Send and confirm
     let signature = crate::provision::send_and_confirm_transaction(&transaction, &rpc_client)
@@ -1329,8 +1313,7 @@ pub(super) fn approve_as_member(
     )
     .map_err(|e| eyre::eyre!("Failed to create approval for proposal #{proposal_index}: {e}"))?;
 
-    let transaction =
-        VersionedTransaction::try_new(VersionedMessage::V0(approve_msg), &[fee_payer_signer])?;
+    let transaction = transaction::sign(approve_msg, &[fee_payer_signer])?;
 
     // Select the disclosure from the account discriminator, never the caller's kind.
     let confirmed = match read_config_transaction(rpc_client, &multisig_address, proposal_index)? {
@@ -1413,10 +1396,7 @@ pub fn execute_common_config_change(
         blockhash,
     )?;
 
-    let transaction = VersionedTransaction::try_new(
-        VersionedMessage::V0(exec_msg),
-        &[fee_payer_signer.as_ref()],
-    )?;
+    let transaction = transaction::sign(exec_msg, &[fee_payer_signer.as_ref()])?;
 
     // Execution is the irreversible step, so disclose the full effect here too
     // rather than relying on whatever was shown at approval time.
