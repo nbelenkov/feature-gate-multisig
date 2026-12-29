@@ -64,6 +64,34 @@ feature-gate-multisig-tool config
 | `config` | Show saved configuration |
 | `interactive` | Launch interactive menu (default) |
 
+### Choose a vanity address
+
+Use `create` to match the feature gate ID (vault 0), the multisig address,
+or both. Start with short patterns. Each extra character can make the search
+much slower, especially when matching both addresses.
+
+```bash
+feature-gate-multisig-tool create --feature-gate-starts-with Feat
+feature-gate-multisig-tool create --multisig-starts-and-ends-with An:za
+feature-gate-multisig-tool create --feature-gate-starts-with Fe --multisig-starts-with An
+```
+
+| Match | Feature gate ID | Multisig address |
+|---|---|---|
+| Prefix | `--feature-gate-starts-with` | `--multisig-starts-with` |
+| Suffix | `--feature-gate-ends-with` | `--multisig-ends-with` |
+| Both ends (`PREFIX:SUFFIX`) | `--feature-gate-starts-and-ends-with` | `--multisig-starts-and-ends-with` |
+
+Patterns use Base58 and are case-sensitive unless you pass `--ignore-case`.
+Multiple patterns for the same address are alternatives. When you specify
+both addresses, each must match one of its patterns. Omit the count used by
+`solana-keygen grind`. The search stops at the first matching pair.
+
+The search runs locally. Use `--num-threads N` to limit CPU usage or Ctrl+C
+to cancel. All networks in the same run share the matching addresses. The
+tool keeps the creation key in memory only, so a later run generates new
+addresses. Always verify the full addresses before signing.
+
 ### Before an activation: check every signer
 
 ```bash

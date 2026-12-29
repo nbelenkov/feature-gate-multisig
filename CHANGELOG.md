@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `create` can search for a vanity feature gate ID, multisig address, or
+  both using Base58 prefixes and suffixes.
+
 ### Changed
 
 - The CLI signs Solana v1 transactions. Existing Squads proposals can still be
