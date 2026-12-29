@@ -18,11 +18,12 @@ mod provision;
 mod squads;
 mod transaction;
 mod utils;
+mod vanity;
 mod verification;
 
 use crate::commands::{
-    check_signer_command, config_command, create_command, interactive_mode, proposal_command,
-    show_command, verify_command, ProposalCommand, ProposalCommandArgs, TransactionKind,
+    check_signer_command, config_command, interactive_mode, proposal_command, show_command,
+    verify_command, ProposalCommand, ProposalCommandArgs, TransactionKind,
 };
 use crate::commands::{proposal::Intent, upgrade::UpgradeRequest};
 use crate::output::Output;
@@ -64,7 +65,9 @@ enum Commands {
 • Multi-network deployment with consistent addresses
 • Comprehensive deployment summary
 
-The contributor key receives Initiate-only permissions, while additional members receive full permissions (Initiate, Vote, Execute)."
+The contributor key receives Initiate-only permissions, while additional members receive full permissions (Initiate, Vote, Execute).
+
+Vanity patterns are alternatives for each address. If you specify both addresses, each must match. Use PREFIX:SUFFIX to require both ends of one address."
     )]
     Create {
         #[arg(
@@ -81,6 +84,8 @@ The contributor key receives Initiate-only permissions, while additional members
             help = "Keypair file path for paying transaction fees (e.g., ~/.config/solana/id.json)"
         )]
         keypair: Option<String>,
+        #[command(flatten)]
+        vanity: vanity::VanityArgs,
     },
     #[command(about = "Show multisig details for a given address")]
     #[command(
@@ -293,7 +298,11 @@ fn handle_command(command: Commands) -> Result<()> {
     let mut config = load_config()?;
 
     match command {
-        Commands::Create { threshold, keypair } => {
+        Commands::Create {
+            threshold,
+            keypair,
+            vanity,
+        } => {
             let threshold_option = threshold.and_then(|t| {
                 if t == 0 {
                     println!(
@@ -306,7 +315,14 @@ fn handle_command(command: Commands) -> Result<()> {
                 }
             });
 
-            create_command(&mut config, threshold_option, keypair)
+            let search = vanity.into_search()?;
+            commands::create::create_with_key_generator(
+                &mut config,
+                threshold_option,
+                keypair,
+                || search.generate(),
+            )
+            .map(|_| ())
         }
         Commands::Show {
             address,

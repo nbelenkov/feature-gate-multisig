@@ -28,6 +28,15 @@ pub fn create_command_with_deployments(
     threshold: Option<u16>,
     keypair_path: Option<String>,
 ) -> Result<Vec<DeploymentResult>> {
+    create_with_key_generator(config, threshold, keypair_path, || Ok(Keypair::new()))
+}
+
+pub(crate) fn create_with_key_generator(
+    config: &mut Config,
+    threshold: Option<u16>,
+    keypair_path: Option<String>,
+    generate: impl FnOnce() -> Result<Keypair>,
+) -> Result<Vec<DeploymentResult>> {
     println!(
         "{}",
         "🚀 Creating feature gate multisig configuration"
@@ -48,9 +57,6 @@ pub fn create_command_with_deployments(
     // Create setup keypair (always separate from fee payer)
     let setup_keypair = Keypair::new();
     let setup_pubkey = setup_keypair.pubkey();
-
-    // Create a persistent create_key for all deployments
-    let create_key = Keypair::new();
 
     // Add contributor as a member with permission 1 (bitmask for Initiate only)
     members.insert(
@@ -75,6 +81,8 @@ pub fn create_command_with_deployments(
         check_fee_payer_balance_on_networks(&fee_payer_pubkey, &saved_networks, 0.05)?;
     }
 
+    // Generate once so every network gets the same multisig and vault addresses.
+    let create_key = generate()?;
     let deployments = if use_saved_networks && !saved_networks.is_empty() {
         deploy_to_saved_networks(
             &saved_networks,
