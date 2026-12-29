@@ -2719,31 +2719,33 @@ fn rpc_e2e_22_parent_can_only_reject_an_unsupported_child_change() {
     );
 }
 
+fn set_loader_account(client: &RpcClient, address: Pubkey, bytes: &[u8], executable: bool) {
+    use feature_gate_multisig_tool::verification::BPF_LOADER_UPGRADEABLE_ID as LOADER;
+    use solana_rpc_client_api::request::RpcRequest;
+    let params = serde_json::json!([address.to_string(),{
+        "owner":LOADER.to_string(), "executable":executable, "lamports":2_000_000_000u64,
+        "data": bytes.iter().map(|b|format!("{b:02x}")).collect::<String>()
+    }]);
+    client
+        .send::<serde_json::Value>(
+            RpcRequest::Custom {
+                method: "surfnet_setAccount",
+            },
+            params,
+        )
+        .unwrap();
+}
+
 // Stage loader-v3 accounts only in the local Surfpool bank. Exercise actual
 // Squads and loader instructions after setup, without shipping a program ELF.
 fn stage_upgrade(client: &RpcClient, vault: Pubkey) -> (Pubkey, Pubkey, Vec<u8>) {
     use feature_gate_multisig_tool::verification::BPF_LOADER_UPGRADEABLE_ID as LOADER;
-    use solana_rpc_client_api::request::RpcRequest;
     let program = Keypair::new().pubkey();
     let buffer = Keypair::new().pubkey();
     let data = Pubkey::find_program_address(&[program.as_ref()], &LOADER).0;
     let memo = Pubkey::from_str_const("MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr");
     let elf = client.get_account(&memo).unwrap().data;
     assert!(elf.starts_with(b"\x7fELF"));
-    let set = |address: Pubkey, bytes: Vec<u8>, executable: bool| {
-        let params = serde_json::json!([address.to_string(),{
-            "owner":LOADER.to_string(), "executable":executable, "lamports":2_000_000_000u64,
-            "data": bytes.iter().map(|b|format!("{b:02x}")).collect::<String>()
-        }]);
-        client
-            .send::<serde_json::Value>(
-                RpcRequest::Custom {
-                    method: "surfnet_setAccount",
-                },
-                params,
-            )
-            .unwrap();
-    };
     let mut deployed = [
         3u32.to_le_bytes().as_slice(),
         &0u64.to_le_bytes(),
@@ -2754,15 +2756,17 @@ fn stage_upgrade(client: &RpcClient, vault: Pubkey) -> (Pubkey, Pubkey, Vec<u8>)
     let old = Pubkey::from_str_const("Memo1UhkJRfHyvLMcVucJwxXeuD728EqVDDwQDxFMNo");
     deployed.extend(client.get_account(&old).unwrap().data);
     deployed.resize(45 + elf.len(), 0);
-    set(data, deployed, false);
-    set(
+    set_loader_account(client, data, &deployed, false);
+    set_loader_account(
+        client,
         program,
-        [2u32.to_le_bytes().as_slice(), data.as_ref()].concat(),
+        &[2u32.to_le_bytes().as_slice(), data.as_ref()].concat(),
         true,
     );
-    set(
+    set_loader_account(
+        client,
         buffer,
-        [1u32.to_le_bytes().as_slice(), &[1], vault.as_ref(), &elf].concat(),
+        &[1u32.to_le_bytes().as_slice(), &[1], vault.as_ref(), &elf].concat(),
         false,
     );
     (program, buffer, elf)
@@ -2818,13 +2822,9 @@ fn run_upgrade(cmd: &mut std::process::Command, error: Option<&str>) -> String {
     text
 }
 
-fn sha256(bytes: &[u8]) -> String {
-    solana_sha256_hasher::hash(bytes)
-        .to_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
+// Output of solana-verify get-executable-hash on the MemoSq4g ELF used
+// by stage_upgrade. Its 15 trailing zero bytes make the raw checksum different.
+const MEMO_PROGRAM_HASH: &str = "68d9bbae7023f8f51d32d0f6ff8a7003921c97c99e77921ccd0f51adcf6295db";
 
 #[test]
 #[ignore = "requires a running surfpool validator; run via make test-surfpool"]
@@ -2848,7 +2848,18 @@ fn rpc_e2e_23_upgrade_via_parent() {
     .unwrap();
     let vault = get_vault_pda(&child, 0).0;
     let (program, buffer, elf) = stage_upgrade(&client, vault);
-    let digest = sha256(&elf);
+    let data = Pubkey::find_program_address(
+        &[program.as_ref()],
+        &feature_gate_multisig_tool::verification::BPF_LOADER_UPGRADEABLE_ID,
+    )
+    .0;
+    // The loader retains rent for ProgramData and spills the entire surplus to vault 0.
+    let before = client.get_account(&data).unwrap();
+    let rent = client
+        .get_minimum_balance_for_rent_exemption(before.data.len())
+        .unwrap();
+    let surplus = before.lamports + client.get_balance(&buffer).unwrap() - rent;
+    let vault_before = client.get_balance(&vault).unwrap();
     let bad = "0".repeat(64);
     for (op, index, outer) in [
         ("propose", None, 2),
@@ -2872,9 +2883,10 @@ fn rpc_e2e_23_upgrade_via_parent() {
             cmd.args(["--buffer", &buffer.to_string()]);
         }
         if op != "reject" {
-            cmd.args(["--sha256", &digest]);
+            cmd.args(["--sha256", MEMO_PROGRAM_HASH]);
         }
-        run_upgrade(&mut cmd, None);
+        let output = run_upgrade(&mut cmd, None);
+        assert!(!output.contains("Verified deployed SHA-256"));
         assert_eq!(
             proposal_at(&client, &parent, outer).approved,
             vec![members[0]]
@@ -2890,12 +2902,22 @@ fn rpc_e2e_23_upgrade_via_parent() {
                 cmd.args(["--index", &outer.to_string()]);
                 cmd
             };
-            if op == "reject" {
-                run_upgrade(&mut resume(), None);
+            let output = if op == "reject" {
+                run_upgrade(&mut resume(), None)
             } else {
                 run_upgrade(resume().args(["--sha256", &bad]), Some("SHA-256 mismatch"));
-                run_upgrade(resume().args(["--sha256", &digest]), None);
-            }
+                run_upgrade(resume().args(["--sha256", MEMO_PROGRAM_HASH]), None)
+            };
+            assert_eq!(
+                output.contains("Reverified upgrade buffer"),
+                action == "execute" && op != "reject",
+                "{output}"
+            );
+            assert_eq!(
+                output.contains("Verified deployed SHA-256"),
+                op == "execute" && action == "execute",
+                "{output}"
+            );
         }
         assert!(matches!(
             proposal_at(&client, &parent, outer).status,
@@ -2910,16 +2932,12 @@ fn rpc_e2e_23_upgrade_via_parent() {
         proposal_at(&client, &child, 2).status,
         ProposalStatus::Executed { .. }
     ));
-    let data = Pubkey::find_program_address(
-        &[program.as_ref()],
-        &feature_gate_multisig_tool::verification::BPF_LOADER_UPGRADEABLE_ID,
-    )
-    .0;
     let deployed = client.get_account(&data).unwrap();
     assert_eq!(&deployed.data[45..], elf);
     assert_eq!(&deployed.data[13..45], vault.as_ref());
     assert_eq!(client.get_balance(&buffer).unwrap(), 0);
-    assert!(client.get_balance(&vault).unwrap() > 0);
+    assert_eq!(deployed.lamports, rent);
+    assert_eq!(client.get_balance(&vault).unwrap(), vault_before + surplus);
 }
 
 #[test]
@@ -2929,8 +2947,7 @@ fn rpc_e2e_24_direct_upgrade() {
     let client = RpcClient::new_with_commitment(rpc_url(), CommitmentConfig::confirmed());
     wait_for_account(&client, &SQUADS_MULTISIG_PROGRAM_ID);
     let (_, ms, vault, members, paths) = setup_eoa_multisig(&client, "direct_upgrade", 2);
-    let (program, buffer, elf) = stage_upgrade(&client, vault);
-    let digest = sha256(&elf);
+    let (program, buffer, _) = stage_upgrade(&client, vault);
     let bad = "0".repeat(64);
     let propose = || {
         let mut cmd = upgrade_command("propose", ms, members[0], &paths[0], program);
@@ -2940,17 +2957,17 @@ fn rpc_e2e_24_direct_upgrade() {
     run_upgrade(&mut propose(), Some("--sha256"));
     run_upgrade(propose().args(["--sha256", &bad]), Some("SHA-256 mismatch"));
     run_upgrade(
-        propose().args(["--sha256", &digest, "--yes"]),
+        propose().args(["--sha256", MEMO_PROGRAM_HASH, "--yes"]),
         Some("explicit confirmation"),
     );
-    run_upgrade(propose().args(["--sha256", &digest]), None);
+    run_upgrade(propose().args(["--sha256", MEMO_PROGRAM_HASH]), None);
     let act = |op, signer: usize, id| {
         let mut cmd = upgrade_command(op, ms, members[signer], &paths[signer], id);
         cmd.args(["--index", "2"]);
         cmd
     };
     run_upgrade(
-        act("approve", 0, Pubkey::new_unique()).args(["--sha256", &digest]),
+        act("approve", 0, Pubkey::new_unique()).args(["--sha256", MEMO_PROGRAM_HASH]),
         Some("Program ID mismatch"),
     );
     for (op, signer) in [("approve", 0), ("approve", 1), ("execute", 1)] {
@@ -2959,13 +2976,54 @@ fn rpc_e2e_24_direct_upgrade() {
             act(op, signer, program).args(["--sha256", &bad]),
             Some("SHA-256 mismatch"),
         );
-        run_upgrade(act(op, signer, program).args(["--sha256", &digest]), None);
+        if op == "execute" {
+            // Both members approved the original buffer. Change one field at a
+            // time in the local bank and make sure the proposal stays approved.
+            let original = client.get_account(&buffer).unwrap().data;
+            for (offset, reason) in [
+                (37 + 4, "Buffer SHA-256 mismatch"),
+                (5, "buffer controlled by vault"),
+            ] {
+                let mut changed = original.clone();
+                changed[offset] ^= 1;
+                set_loader_account(&client, buffer, &changed, false);
+                run_upgrade(
+                    act(op, signer, program).args(["--sha256", MEMO_PROGRAM_HASH]),
+                    Some(reason),
+                );
+                assert!(matches!(
+                    proposal_at(&client, &ms, 2).status,
+                    ProposalStatus::Approved { .. }
+                ));
+            }
+            set_loader_account(&client, buffer, &original, false);
+        }
+        let output = run_upgrade(
+            act(op, signer, program).args(["--sha256", MEMO_PROGRAM_HASH]),
+            None,
+        );
+        assert_eq!(
+            output.contains("Reverified upgrade buffer"),
+            op == "execute",
+            "{output}"
+        );
+        assert_eq!(
+            output.contains("Verified deployed SHA-256"),
+            op == "execute",
+            "{output}"
+        );
     }
     assert!(matches!(
         proposal_at(&client, &ms, 2).status,
         ProposalStatus::Executed { .. }
     ));
     assert_eq!(client.get_balance(&buffer).unwrap(), 0);
+    let balance = client.get_balance(&vault).unwrap();
+    run_upgrade(
+        act("execute", 1, program).args(["--sha256", MEMO_PROGRAM_HASH]),
+        Some("Proposal #2 is Executed and cannot be executed"),
+    );
+    assert_eq!(client.get_balance(&vault).unwrap(), balance);
 }
 
 #[test]
@@ -2999,7 +3057,7 @@ fn rpc_e2e_25_immediate_parent_upgrade() {
         None,
     )
     .unwrap();
-    let (program, buffer, elf) = stage_upgrade(&client, get_vault_pda(&child, 0).0);
+    let (program, buffer, _) = stage_upgrade(&client, get_vault_pda(&child, 0).0);
     for op in ["propose", "approve", "execute"] {
         let mut cmd = upgrade_command(op, child, parent, path.to_str().unwrap(), program);
         if op == "propose" {
@@ -3007,15 +3065,89 @@ fn rpc_e2e_25_immediate_parent_upgrade() {
         } else {
             cmd.args(["--index", "1"]);
         }
-        let output = run_upgrade(cmd.args(["--sha256", &sha256(&elf)]), None);
+        let output = run_upgrade(cmd.args(["--sha256", MEMO_PROGRAM_HASH]), None);
         assert!(
             output.contains(&format!("config authority {authority}")),
             "{output}"
         );
         assert!(output.contains("Reverified upgrade buffer"), "{output}");
+        assert_eq!(
+            output.contains("Verified deployed SHA-256"),
+            op == "execute",
+            "{output}"
+        );
     }
     assert!(matches!(
         proposal_at(&client, &child, 1).status,
         ProposalStatus::Executed { .. }
     ));
+}
+
+#[test]
+#[ignore = "requires a running surfpool validator; run via make test-surfpool"]
+fn rpc_e2e_26_upgrade_requires_both_parent_vaults() {
+    init_test_env();
+    let client = RpcClient::new_with_commitment(rpc_url(), CommitmentConfig::confirmed());
+    wait_for_account(&client, &SQUADS_MULTISIG_PROGRAM_ID);
+    let (_, a, vault_a, members_a, paths_a) = setup_eoa_multisig(&client, "upgrade_a", 2);
+    let (_, b, vault_b, members_b, paths_b) = setup_eoa_multisig(&client, "upgrade_b", 2);
+    let payer = load_signer(&paths_a[0], "payer").unwrap();
+    let (child, _) = create_multisig(
+        rpc_url(),
+        payer.as_ref(),
+        &Keypair::new(),
+        [vault_a, vault_b]
+            .into_iter()
+            .map(|key| Member {
+                key,
+                permissions: full_permissions(),
+            })
+            .collect(),
+        2,
+        None,
+    )
+    .unwrap();
+    let (program, buffer, _) = stage_upgrade(&client, get_vault_pda(&child, 0).0);
+
+    // Each parent already has proposal #1. Its first signer creates and
+    // approves the next action, then a second signer ratifies it.
+    let via_parent = |op: &str, parent: Pubkey, members: &[Pubkey], paths: &[String], outer| {
+        let mut start = upgrade_command(op, child, parent, &paths[0], program);
+        if op == "propose" {
+            start.args(["--buffer", &buffer.to_string()]);
+        } else {
+            start.args(["--index", "1"]);
+        }
+        run_upgrade(start.args(["--sha256", MEMO_PROGRAM_HASH]), None);
+        assert_eq!(
+            proposal_at(&client, &parent, outer).approved,
+            vec![members[0]]
+        );
+        let executor = usize::from(op != "propose");
+        for (action, signer) in [("approve", 1), ("execute", executor)] {
+            let mut resume =
+                upgrade_command(action, parent, members[signer], &paths[signer], program);
+            resume.args(["--index", &outer.to_string(), "--sha256", MEMO_PROGRAM_HASH]);
+            run_upgrade(&mut resume, None);
+        }
+        proposal_at(&client, &child, 1)
+    };
+
+    let proposed = via_parent("propose", a, &members_a, &paths_a, 2);
+    assert!(proposed.approved.is_empty());
+    let first = via_parent("approve", a, &members_a, &paths_a, 3);
+    assert_eq!(first.approved, vec![vault_a]);
+    let mut early = upgrade_command("execute", child, a, &paths_a[0], program);
+    run_upgrade(
+        early.args(["--index", "1", "--sha256", MEMO_PROGRAM_HASH]),
+        Some("Proposal #1 is Active and cannot be executed"),
+    );
+
+    let both = via_parent("approve", b, &members_b, &paths_b, 2);
+    assert!(matches!(both.status, ProposalStatus::Approved { .. }));
+    assert_eq!(both.approved.len(), 2);
+    assert!(both.approved.contains(&vault_a) && both.approved.contains(&vault_b));
+    let executed = via_parent("execute", b, &members_b, &paths_b, 3);
+    assert!(matches!(executed.status, ProposalStatus::Executed { .. }));
+    assert_eq!(client.get_balance(&buffer).unwrap(), 0);
 }
