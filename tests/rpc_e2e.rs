@@ -1982,12 +1982,15 @@ fn read_http_body(stream: &mut TcpStream) -> Option<Vec<u8>> {
     Some(buf[header_end..].to_vec())
 }
 
-/// Swap the queried pubkey when the request is `getAccountInfo(<from>)`.
+/// Substitute the account for balance and account reads in the local tests.
 fn substitute_account_query(body: &[u8], from: &str, to: &str, count: &AtomicUsize) -> Vec<u8> {
     let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(body) else {
         return body.to_vec();
     };
-    if json.get("method").and_then(|m| m.as_str()) != Some("getAccountInfo") {
+    if !matches!(
+        json.get("method").and_then(|m| m.as_str()),
+        Some("getAccountInfo" | "getBalance")
+    ) {
         return body.to_vec();
     }
     let Some(target) = json
@@ -3272,4 +3275,214 @@ fn rpc_e2e_28_vanity_creation_matches_both_addresses() {
         .all(|key| state.members.iter().any(|m| m.key == *key)));
     assert_eq!(proposal_at(&client, &multisig, 1).transaction_index, 1);
     assert!(client.get_balance(&vault).unwrap() > 0);
+}
+
+fn run_create_with_key(path: &std::path::Path, args: &[&str]) -> (bool, String) {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_feature-gate-multisig-tool"))
+        .env("NO_COLOR", "1")
+        .args(["create", "--create-keypair"])
+        .arg(path)
+        .args(args)
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (output.status.success(), text)
+}
+
+#[test]
+#[ignore = "requires a running surfpool validator; run via make test-surfpool"]
+fn rpc_e2e_29_retry_creation_with_saved_key() {
+    use feature_gate_multisig_tool::squads::{get_multisig_pda, PERMISSION_INITIATE};
+    use feature_gate_multisig_tool::utils::save_config;
+
+    init_test_env();
+    let client = RpcClient::new_with_commitment(rpc_url(), CommitmentConfig::confirmed());
+    wait_for_account(&client, &SQUADS_MULTISIG_PROGRAM_ID);
+    let (mut config, _, _, members, _) = setup_eoa_multisig(&client, "retry", 2);
+    let path = env::temp_dir().join(format!("create-{}.json", Keypair::new().pubkey()));
+    let run = |args: &[&str]| run_create_with_key(&path, args);
+
+    // One unreachable network must fail the command without blocking the next.
+    config.networks.insert(0, "http://127.0.0.1:0".into());
+    save_config(&config).unwrap();
+    let (ok, text) = run(&["--feature-gate-starts-with", "A"]);
+    assert!(!ok && path.exists(), "{text}");
+    assert!(
+        text.contains("No creation keypair found")
+            && text.contains("Reuse the same --create-keypair"),
+        "{text}"
+    );
+    let key = solana_keypair::read_keypair_file(&path).unwrap();
+    let multisig = get_multisig_pda(&key.pubkey()).0;
+    let vault = get_vault_pda(&multisig, 0).0;
+    assert!(vault.to_string().starts_with('A'));
+    let ms = fetch_squads_multisig(&client, &multisig, "multisig").unwrap();
+    assert!(ms.members.iter().all(|m| m.key != key.pubkey()));
+    let tx = fetch_vault_transaction(&client, &multisig, 1).unwrap();
+    assert!(ms
+        .members
+        .iter()
+        .any(|m| m.key == tx.creator && m.permissions.mask == PERMISSION_INITIATE));
+
+    config.networks.remove(0);
+    save_config(&config).unwrap();
+    let balances = || {
+        (
+            client.get_balance(&members[0]).unwrap(),
+            client.get_balance(&vault).unwrap(),
+        )
+    };
+    let before = balances();
+    // An existing deployment needs no SOL from this run's payer.
+    let empty = path.with_extension("unfunded.json");
+    solana_keypair::write_keypair_file(&Keypair::new(), &empty).unwrap();
+    let (ok, text) = run(&["--keypair", empty.to_str().unwrap()]);
+    assert!(ok && text.contains("Already deployed"), "{text}");
+    std::fs::remove_file(empty).unwrap();
+    let (ok, text) = run(&["--threshold", "1"]);
+    assert!(!ok && text.contains("Existing threshold"), "{text}");
+    let (ok, text) = run(&["--feature-gate-starts-with", "B"]);
+    assert!(!ok && text.contains("vanity"), "{text}");
+    assert_eq!(balances(), before);
+    assert_eq!(
+        solana_keypair::read_keypair_file(&path).unwrap().pubkey(),
+        key.pubkey()
+    );
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+#[ignore = "requires a running surfpool validator; run via make test-surfpool"]
+fn rpc_e2e_30_partial_creation_is_read_only() {
+    use feature_gate_multisig_tool::squads::PERMISSION_INITIATE;
+    use feature_gate_multisig_tool::utils::save_config;
+
+    init_test_env();
+    let client = RpcClient::new_with_commitment(rpc_url(), CommitmentConfig::confirmed());
+    wait_for_account(&client, &SQUADS_MULTISIG_PROGRAM_ID);
+    let payer = Keypair::new();
+    client
+        .request_airdrop(&payer.pubkey(), 1_000_000_000)
+        .unwrap();
+    wait_for_account(&client, &payer.pubkey());
+    let key = Keypair::new();
+    let dir = env::temp_dir().join(format!("partial-{}", key.pubkey()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("create.json");
+    let payer_path = dir.join("payer.json");
+    solana_keypair::write_keypair_file(&key, &path).unwrap();
+    solana_keypair::write_keypair_file(&payer, &payer_path).unwrap();
+    let config = Config {
+        networks: vec![rpc_url()],
+        threshold: 1,
+        members: vec![payer.pubkey().to_string()],
+        fee_payer_path: Some(payer_path.to_string_lossy().into_owned()),
+        voting_key: None,
+    };
+    save_config(&config).unwrap();
+    let members = vec![
+        Member {
+            key: Keypair::new().pubkey(),
+            permissions: Permissions {
+                mask: PERMISSION_INITIATE,
+            },
+        },
+        Member {
+            key: payer.pubkey(),
+            permissions: full_permissions(),
+        },
+    ];
+    let (ms, _) = create_multisig(rpc_url(), &payer, &key, members, 1).unwrap();
+    let vault = get_vault_pda(&ms, 0).0;
+    let retry = |path: &std::path::Path| {
+        let before = client.get_balance(&payer.pubkey()).unwrap();
+        let (ok, text) = run_create_with_key(path, &[]);
+        assert!(!ok, "{text}");
+        assert_eq!(client.get_balance(&payer.pubkey()).unwrap(), before);
+        text
+    };
+    assert!(retry(&payer_path).contains("dedicated creation keypair"));
+    let text = retry(&path);
+    assert!(
+        text.contains("Missing activation proposal #1") && text.contains("Missing rent funding"),
+        "{text}"
+    );
+
+    // A full member can create the proposal after the setup key has gone.
+    create_vault_proposal(
+        &config,
+        ms,
+        payer.pubkey(),
+        payer_path.to_string_lossy().into_owned(),
+        TransactionKind::Activate,
+    )
+    .unwrap();
+    let text = retry(&path);
+    assert!(
+        text.contains("Missing rent funding")
+            && text.contains(&vault.to_string())
+            && !text.contains("Missing activation proposal"),
+        "{text}"
+    );
+    assert_eq!(client.get_balance(&vault).unwrap(), 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires a running surfpool validator; run via make test-surfpool"]
+fn rpc_e2e_31_preflight_all_clusters_before_signing() {
+    use feature_gate_multisig_tool::squads::get_multisig_pda;
+    use feature_gate_multisig_tool::utils::save_config;
+    init_test_env();
+    let client = RpcClient::new_with_commitment(rpc_url(), CommitmentConfig::confirmed());
+    wait_for_account(&client, &SQUADS_MULTISIG_PROGRAM_ID);
+    let (mut config, _, _, members, _) = setup_eoa_multisig(&client, "preflight", 2);
+    let payer = members[0];
+    let before = client.get_balance(&payer).unwrap();
+    let low = Keypair::new().pubkey();
+    client.request_airdrop(&low, 1_000_000).unwrap();
+    wait_for_account(&client, &low);
+    let unfunded = SubstitutingRpcProxy::start(payer, low);
+    config.networks.push(unfunded.url());
+    save_config(&config).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_feature-gate-multisig-tool"))
+        .arg("create")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !out.status.success() && text.contains("insufficient balance"),
+        "{text}"
+    );
+    assert!(unfunded.substitutions() > 0);
+    assert_eq!(client.get_balance(&payer).unwrap(), before);
+
+    // A saved key must protect the first cluster too.
+    let path = env::temp_dir().join(format!("preflight-{}.json", Keypair::new().pubkey()));
+    let (ok, text) = run_create_with_key(&path, &[]);
+    assert!(!ok && text.contains("insufficient balance"), "{text}");
+    assert_eq!(client.get_balance(&payer).unwrap(), before);
+    config.networks = vec![rpc_url()];
+    save_config(&config).unwrap();
+    let (ok, text) = run_create_with_key(&path, &[]);
+    assert!(ok, "{text}");
+
+    // First endpoint reports an unused address, second has different governance.
+    let key = solana_keypair::read_keypair_file(&path).unwrap();
+    let multisig = get_multisig_pda(&key.pubkey()).0;
+    let fresh = SubstitutingRpcProxy::start(multisig, Keypair::new().pubkey());
+    config.networks.insert(0, fresh.url());
+    save_config(&config).unwrap();
+    let (ok, text) = run_create_with_key(&path, &["--threshold", "1"]);
+    assert!(fresh.substitutions() > 0);
+    assert!(!ok && text.contains("Existing threshold"), "{text}");
+    assert!(
+        !text.contains("Review Feature Gate Multisig Details"),
+        "{text}"
+    );
+    std::fs::remove_file(path).unwrap();
 }
