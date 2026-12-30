@@ -9,11 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `create --create-keypair <PATH>` saves or reuses a dedicated Solana
+  keypair to deploy the same addresses across runs.
 - `create` can search for a vanity feature gate ID, multisig address, or
   both using Base58 prefixes and suffixes.
 
 ### Changed
 
+- `create` checks governance and fee payer balances across selected clusters
+  before signing. It skips matching deployments, reports incomplete ones
+  and exits non-zero if any cluster fails.
 - The CLI signs Solana v1 transactions. Existing Squads proposals can still be
   approved and executed. RPC endpoints and hardware wallets must support v1.
 - The Rust builders `create_transaction_and_proposal_message`,

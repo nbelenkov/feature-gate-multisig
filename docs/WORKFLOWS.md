@@ -153,10 +153,10 @@ feature-gate-multisig-tool
 # Select: "Create new feature gate multisig"
 ```
 
-The CLI `create` in the [quick reference](#cli-quick-reference) runs the same
-flow non-interactively: members and networks come from the saved config,
-`--threshold` overrides the saved value, and `--keypair` skips the fee payer
-prompt.
+The CLI `create` in the [quick reference](#cli-quick-reference) can reuse
+saved members and networks. `--threshold` overrides the saved value and
+`--keypair` selects the fee payer. To retry across clusters, use a separate
+[`--create-keypair` file](../README.md#reuse-addresses-across-runs) from the first run.
 
 ### What happens:
 1. Prompts for members (public keys with Vote/Execute permissions)

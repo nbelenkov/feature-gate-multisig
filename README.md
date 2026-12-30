@@ -88,9 +88,42 @@ both addresses, each must match one of its patterns. Omit the count used by
 `solana-keygen grind`. The search stops at the first matching pair.
 
 The search runs locally. Use `--num-threads N` to limit CPU usage or Ctrl+C
-to cancel. All networks in the same run share the matching addresses. The
-tool keeps the creation key in memory only, so a later run generates new
-addresses. Always verify the full addresses before signing.
+to cancel. All networks in the same run share the matching addresses.
+Always verify the full addresses before signing.
+
+### Reuse addresses across runs
+
+By default, `create` keeps the creation key in memory and generates new
+addresses each run. To keep the addresses, use a dedicated Solana keypair
+file in a private directory. Anyone with this file can create the multisig
+on a cluster where it does not yet exist. Keep it separate from the fee
+payer and member keys.
+
+```bash
+feature-gate-multisig-tool create --create-keypair ~/.config/solana/gate.json --feature-gate-starts-with Fe
+feature-gate-multisig-tool create --create-keypair ~/.config/solana/gate.json
+```
+
+If the file is missing, the CLI saves the key before deployment. **Check
+the path on retries.** A typo can generate new addresses. An existing file
+must match any supplied vanity patterns. The CLI never overwrites it.
+On Unix, the file must be accessible only to its owner (`chmod 600`).
+
+Select all clusters before signing. `create` checks existing multisigs and
+requires a fee payer balance of at least 0.05 SOL on each cluster that needs
+a new deployment. A governance mismatch or failed balance check stops the
+whole run before signing.
+
+`create` skips matching deployments after checking activation proposal #1
+and vault funding. It reports partial deployments without changing them.
+If a cluster is unreachable during the multisig check, the CLI continues
+on other clusters only when you supplied `--create-keypair`. Any failed
+cluster gives a non-zero exit code. Check on-chain state before retrying.
+
+The Initiate-only setup key remains temporary. Deploying to a new cluster
+in a later run gives it a different setup member. `create` allows this
+difference. `show` reports it and `verify` exits non-zero when comparing
+those clusters.
 
 ### Before an activation: check every signer
 
