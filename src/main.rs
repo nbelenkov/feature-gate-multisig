@@ -12,6 +12,7 @@
 
 mod commands;
 mod constants;
+mod create_key;
 mod feature_gate_program;
 mod output;
 mod provision;
@@ -84,6 +85,9 @@ Vanity patterns are alternatives for each address. If you specify both addresses
             help = "Keypair file path for paying transaction fees (e.g., ~/.config/solana/id.json)"
         )]
         keypair: Option<String>,
+        /// Reuse a Solana creation keypair, or save a new one here before deployment
+        #[arg(long, value_name = "PATH")]
+        create_keypair: Option<std::path::PathBuf>,
         #[command(flatten)]
         vanity: vanity::VanityArgs,
     },
@@ -276,7 +280,9 @@ fn main() {
 
         // Provide helpful error messages for common issues
         let error_msg = e.to_string();
-        if error_msg.contains("config") {
+        if error_msg.starts_with("Governance mismatch") {
+            Output::hint("Compare the existing multisig with the intended governance settings before retrying.");
+        } else if error_msg.contains("config") {
             Output::hint("Try running: feature-gate-multisig-tool config");
         } else if error_msg.contains("address") || error_msg.contains("pubkey") {
             Output::hint("Public keys should be valid base58-encoded addresses");
@@ -301,6 +307,7 @@ fn handle_command(command: Commands) -> Result<()> {
         Commands::Create {
             threshold,
             keypair,
+            create_keypair,
             vanity,
         } => {
             let threshold_option = threshold.and_then(|t| {
@@ -320,7 +327,8 @@ fn handle_command(command: Commands) -> Result<()> {
                 &mut config,
                 threshold_option,
                 keypair,
-                || search.generate(),
+                create_keypair.is_some(),
+                create_key::prepare(create_keypair, search)?,
             )
             .map(|_| ())
         }

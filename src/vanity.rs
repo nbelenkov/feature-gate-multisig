@@ -171,7 +171,7 @@ impl VanityArgs {
 }
 
 impl Search {
-    fn matches(&self, create_key: &Pubkey) -> bool {
+    pub(crate) fn matches(&self, create_key: &Pubkey) -> bool {
         let matches_any = |key: Pubkey, patterns: &[Pattern]| {
             let mut address = key.to_string();
             if self.ignore_case {

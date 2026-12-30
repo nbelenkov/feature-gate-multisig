@@ -588,7 +588,7 @@ pub fn prompt_for_fee_payer_path(config: &Config) -> Result<String> {
 }
 
 pub fn prompt_for_network(config: &Config) -> Result<String> {
-    let default_network = &config.networks[0]; // We guarantee networks is not empty after migration
+    let default_network = config.networks.first().map_or("", String::as_str);
 
     loop {
         let input = Text::new("Enter RPC URL for deployment:")
@@ -682,6 +682,25 @@ fn create_child_vote_transaction_message(
     build_squads_transaction_message(&parent_member_pubkey, &[ix], &[])
 }
 
+pub(crate) fn feature_gate_rent(
+    rpc_client: &solana_rpc_client::rpc_client::RpcClient,
+) -> Result<u64> {
+    use crate::feature_gate_program::FEATURE_ACCOUNT_SIZE;
+    // This value is signed into a transfer out of the fee payer, so it cannot be
+    // taken on the endpoint's word. Rent for a fixed-size account is locally
+    // computable, so treat the local figure as a ceiling and only accept a
+    // smaller answer.
+    let rent = rpc_client.get_minimum_balance_for_rent_exemption(FEATURE_ACCOUNT_SIZE)?;
+    let expected = rent_exempt_minimum(FEATURE_ACCOUNT_SIZE);
+    if rent == 0 || rent > expected {
+        return Err(eyre::eyre!(
+            "Endpoint reports {rent} lamports of rent for a {FEATURE_ACCOUNT_SIZE}-byte account. Expected 1 to {expected} lamports."
+        ));
+    }
+
+    Ok(rent)
+}
+
 /// Create and send a transaction to fund the feature gate account with rent-exempt lamports
 ///
 /// # Arguments
@@ -701,17 +720,7 @@ pub fn create_and_send_funding_transaction(
 
     let rpc_client = create_rpc_client(rpc_url);
 
-    // This value is signed into a transfer out of the fee payer, so it cannot be
-    // taken on the endpoint's word. Rent for a fixed-size account is locally
-    // computable, so treat the local figure as a ceiling and only accept a
-    // smaller answer.
-    let rent = rpc_client.get_minimum_balance_for_rent_exemption(FEATURE_ACCOUNT_SIZE)?;
-    let expected = rent_exempt_minimum(FEATURE_ACCOUNT_SIZE);
-    if rent > expected {
-        return Err(eyre::eyre!(
-            "Endpoint reports {rent} lamports of rent for a {FEATURE_ACCOUNT_SIZE}-byte account,              more than the {expected} this size can require. Refusing to sign a transfer of that amount."
-        ));
-    }
+    let rent = feature_gate_rent(&rpc_client)?;
 
     crate::output::Output::info(&format!(
         "Funding feature gate address with {} lamports (rent-exempt minimum for {} bytes)",
@@ -1074,101 +1083,33 @@ pub fn check_fee_payer_balance_on_networks(
     required_balance_sol: f64,
 ) -> Result<()> {
     use crate::output::Output;
-
     const LAMPORTS_PER_SOL: u64 = 1_000_000_000;
-    let required_lamports = (required_balance_sol * LAMPORTS_PER_SOL as f64) as u64;
+    let required = (required_balance_sol * LAMPORTS_PER_SOL as f64) as u64;
 
     Output::header("💰 Checking Fee Payer Balance");
-    println!();
-
-    let mut insufficient_balance_networks = Vec::new();
-    let mut network_errors = Vec::new();
-
-    for network in networks {
-        let network_display = get_network_display(network);
-
-        // Create RPC client for this network
-        let rpc_client = crate::provision::create_rpc_client(network);
-
-        // Check balance with retries
-        match rpc_client.get_balance(fee_payer_pubkey) {
-            Ok(balance_lamports) => {
-                let balance_sol = balance_lamports as f64 / LAMPORTS_PER_SOL as f64;
-
-                if balance_lamports >= required_lamports {
-                    println!(
-                        "  {} {}: {} SOL",
-                        "✓".bright_green(),
-                        network_display.bright_white(),
-                        format!("{:.4}", balance_sol).bright_green()
-                    );
-                } else {
-                    println!(
-                        "  {} {}: {} SOL (insufficient - need {:.3})",
-                        "❌".bright_red(),
-                        network_display.bright_white(),
-                        format!("{:.4}", balance_sol).bright_red(),
-                        required_balance_sol.to_string().bright_yellow()
-                    );
-                    insufficient_balance_networks.push((network_display.to_string(), balance_sol));
-                }
+    let mut failed = false;
+    for url in networks {
+        match create_rpc_client(url).get_balance(fee_payer_pubkey) {
+            Ok(balance) if balance >= required => Output::success(&format!(
+                "{url}: {:.4} SOL",
+                balance as f64 / LAMPORTS_PER_SOL as f64
+            )),
+            Ok(balance) => {
+                failed = true;
+                Output::error(&format!(
+                    "{url}: insufficient balance ({balance} lamports, need {required})"
+                ));
             }
             Err(e) => {
-                println!(
-                    "  {} {}: {}",
-                    "⚠️".bright_yellow(),
-                    network_display.bright_white(),
-                    "Could not check balance".bright_red()
-                );
-                network_errors.push((network_display.to_string(), e.to_string()));
+                failed = true;
+                Output::error(&format!("Cannot check fee payer balance on {url}: {e}"));
             }
         }
     }
-
-    println!();
-
-    // Report any issues
-    if !insufficient_balance_networks.is_empty() {
-        Output::error(&format!(
-            "Fee payer has insufficient balance on {} network(s)",
-            insufficient_balance_networks.len()
-        ));
-        for (network, balance) in &insufficient_balance_networks {
-            println!(
-                "  {} {}: {:.4} SOL (need {:.3} SOL)",
-                "•".bright_red(),
-                network.bright_white(),
-                balance,
-                required_balance_sol.to_string().bright_yellow()
-            );
-        }
-        println!();
-        return Err(eyre::eyre!(
-            "Fee payer needs at least {:.3} SOL on all networks for deployment",
-            required_balance_sol
-        ));
-    }
-
-    if !network_errors.is_empty() {
-        Output::warning(&format!(
-            "Could not check balance on {} network(s) - proceeding anyway",
-            network_errors.len()
-        ));
-        for (network, error) in &network_errors {
-            println!(
-                "  {} {}: {}",
-                "•".bright_yellow(),
-                network.bright_white(),
-                error
-            );
-        }
-        println!();
-    }
-
-    if insufficient_balance_networks.is_empty() && network_errors.is_empty() {
-        Output::success("Fee payer has sufficient balance on all networks");
-    }
-
+    eyre::ensure!(
+        !failed,
+        "Fee payer balance check failed. No transactions sent."
+    );
     Ok(())
 }
 

@@ -16,7 +16,7 @@ use crate::transaction;
 
 use crate::utils::{decode_permissions, get_network_display};
 use colored::Colorize;
-use eyre::eyre;
+use eyre::{eyre, WrapErr};
 use indicatif::ProgressBar;
 use inquire::Confirm;
 use solana_commitment_config::CommitmentConfig;
@@ -27,7 +27,9 @@ use solana_message::{v0, v1::Message, AddressLookupTableAccount};
 use solana_pubkey::Pubkey;
 use solana_rpc_client::rpc_client::RpcClient;
 use solana_rpc_client_api::client_error::{Error as ClientError, ErrorKind as ClientErrorKind};
-use solana_rpc_client_api::config::RpcSendTransactionConfig;
+use solana_rpc_client_api::config::{
+    RpcAccountInfoConfig, RpcSendTransactionConfig, UiAccountEncoding,
+};
 use solana_rpc_client_api::request::{RpcError, RpcResponseErrorData};
 use solana_rpc_client_api::response::RpcSimulateTransactionResult;
 use solana_signer::Signer;
@@ -40,6 +42,15 @@ pub fn create_rpc_client(url: &str) -> RpcClient {
     RpcClient::new_with_commitment(url, CommitmentConfig::confirmed())
 }
 
+// Decode explicitly so malformed data is an error, never a missing account.
+pub(crate) fn account_read_config(rpc: &RpcClient) -> RpcAccountInfoConfig {
+    RpcAccountInfoConfig {
+        encoding: Some(UiAccountEncoding::Base64Zstd),
+        commitment: Some(rpc.commitment()),
+        ..Default::default()
+    }
+}
+
 /// Fetch a multisig account and validate owner + Anchor discriminator before deserializing.
 /// Use for any multisig address that originates from user input.
 pub fn fetch_squads_multisig(
@@ -47,9 +58,26 @@ pub fn fetch_squads_multisig(
     address: &Pubkey,
     account_kind: &str,
 ) -> eyre::Result<crate::squads::Multisig> {
-    let acc = rpc_client
-        .get_account(address)
-        .map_err(|e| eyre!("Failed to fetch {} {}: {}", account_kind, address, e))?;
+    fetch_squads_multisig_if_present(rpc_client, address, account_kind)?
+        .ok_or_else(|| eyre!("Failed to fetch {account_kind} {address}: AccountNotFound"))
+}
+
+/// Only a confirmed null response means the address is available for creation.
+pub(crate) fn fetch_squads_multisig_if_present(
+    rpc_client: &RpcClient,
+    address: &Pubkey,
+    account_kind: &str,
+) -> eyre::Result<Option<crate::squads::Multisig>> {
+    let Some(acc) = rpc_client
+        .get_ui_account_with_config(address, account_read_config(rpc_client))
+        .wrap_err_with(|| format!("Failed to fetch {account_kind} {address}"))?
+        .value
+    else {
+        return Ok(None);
+    };
+    let acc = acc
+        .to_account()
+        .ok_or_else(|| eyre!("Cannot decode {account_kind} {address}"))?;
     if acc.owner != SQUADS_MULTISIG_PROGRAM_ID {
         // The most common mix-up: pasting the feature gate account (the
         // multisig's vault PDA) instead of the multisig itself.
@@ -99,7 +127,7 @@ pub fn fetch_squads_multisig(
         ));
     }
 
-    Ok(multisig)
+    Ok(Some(multisig))
 }
 
 /// Fetch the vault transaction at `index`, authenticated: Squads-owned, and
@@ -477,8 +505,13 @@ pub fn get_squads_account_data_with_retry(
             std::thread::sleep(Duration::from_millis(delay));
         }
 
-        match rpc_client.get_account(pubkey) {
-            Ok(account) => {
+        match rpc_client.get_ui_account_with_config(pubkey, account_read_config(rpc_client)) {
+            Ok(response) => {
+                let account = response
+                    .value
+                    .ok_or_else(|| eyre!("AccountNotFound: {pubkey}"))?
+                    .to_account()
+                    .ok_or_else(|| eyre!("Cannot decode Squads account {pubkey}"))?;
                 if account.owner != SQUADS_MULTISIG_PROGRAM_ID {
                     return Err(eyre!(
                         "Account {} is not owned by the Squads program (owner: {}); \
@@ -1233,6 +1266,57 @@ mod tests {
 
     fn result(value: Value) -> Value {
         json!({ "jsonrpc": "2.0", "id": 1, "result": value })
+    }
+
+    #[test]
+    fn only_null_allows_creation() {
+        let address = Pubkey::new_unique();
+        let missing = result(json!({"context":{"slot":1},"value":null}));
+        let failed = json!({"jsonrpc":"2.0","id":1,
+            "error":{"code":-32602,"message":"AccountNotFound"}});
+        let invalid = result(json!({"context":{"slot":1},"value":{
+            "lamports":1, "owner":SQUADS_MULTISIG_PROGRAM_ID.to_string(),
+            "data":["!","base64"], "executable":false, "rentEpoch":0
+        }}));
+        let (rpc, _) = scripted_rpc(vec![missing, failed, invalid]);
+        assert!(fetch_squads_multisig_if_present(&rpc, &address, "multisig")
+            .unwrap()
+            .is_none());
+        assert!(fetch_squads_multisig_if_present(&rpc, &address, "multisig").is_err());
+        let error = fetch_squads_multisig_if_present(&rpc, &address, "multisig")
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("Cannot decode"), "{error:#}");
+    }
+
+    #[test]
+    fn feature_gate_rent_rejects_zero_and_above_ceiling() {
+        let (rpc, _) = scripted_rpc(vec![
+            result(json!(0)),
+            result(json!(953521)),
+            result(json!(953520)),
+        ]);
+        assert!(crate::utils::feature_gate_rent(&rpc).is_err());
+        assert!(crate::utils::feature_gate_rent(&rpc).is_err());
+        assert_eq!(crate::utils::feature_gate_rent(&rpc).unwrap(), 953520);
+    }
+
+    #[test]
+    fn preflight_requires_a_readable_balance_on_every_pending_cluster() {
+        let (funded, calls) = scripted_rpc(vec![result(json!({
+            "context": {"slot": 1}, "value": 50_000_000
+        }))]);
+        let (unknown, _) = scripted_rpc(vec![json!({
+            "jsonrpc": "2.0", "id": 1, "error": {"code": -32602, "message": "unavailable"}
+        })]);
+        let networks = [unknown.url(), funded.url()];
+        assert!(crate::utils::check_fee_payer_balance_on_networks(
+            &Pubkey::new_unique(),
+            &networks,
+            0.05
+        )
+        .is_err());
+        assert_eq!(*calls.lock().unwrap(), ["getBalance"]);
     }
 
     fn simulation_failed() -> Value {

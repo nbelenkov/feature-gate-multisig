@@ -79,7 +79,8 @@ pub fn verify_command(config: &Config, address: Option<Pubkey>) -> Result<()> {
         }
     }
 
-    // Drift between clusters means at least one deployment is tampered or stale.
+    // Keep the full comparison even when separate create runs could explain
+    // a different Initiate-only member. Its private key's disposal is unverifiable.
     incomplete |= report_cross_network_consistency(&seen);
 
     if incomplete {
@@ -146,9 +147,7 @@ fn verify_on_network(
     }
 }
 
-/// Flag governance-config drift across networks. The tool deploys identical
-/// config everywhere, so any difference between the clusters where the multisig
-/// exists points to a tampered or stale deployment.
+/// Flag governance-config drift across networks, including setup keys.
 /// Returns true when the deployments disagree.
 pub(crate) fn report_cross_network_consistency(seen: &[(&str, Multisig)]) -> bool {
     if seen.len() < 2 {
